@@ -687,7 +687,41 @@ to it. Rounds keep finding small things in a heuristic query, so stop when a rev
 no open issue. The merge itself needs a code-owner review (the ruleset requires it from the
 `codeql-community-packs-admin` team) and the required checks.
 
+### Fork-first publication
+
+For a batch, build each unit in the maintainer's public fork of CCP before anything goes upstream:
+
+1. Check the fork: `gh api repos/<fork>/compare/main...GitHubSecurityLab:CodeQL-Community-Packs:main`
+   (sync with `gh repo sync <fork>` when it is behind), Actions enabled
+   (`gh api repos/<fork>/actions/permissions`), and the rulesets (`gh api repos/<fork>/rulesets`).
+   A fork does not inherit the upstream ruleset that requests Copilot code review on every push,
+   so request it on each fork pull request yourself
+   (`gh pr edit <n> -R <fork> --add-reviewer @copilot` on a recent gh, or the reviewer menu).
+2. One branch and one pull request per unit, inside the fork, against the fork's `main`, with the
+   same neutral text the upstream pull request will carry ([Disclosure](#disclosure)).
+3. The unit is ready when the fork CI is green, Gate 1 and Gate 2 pass, and every Copilot code
+   review finding is fixed or answered and its thread resolved (the loop above).
+4. Only then, and only with the human's approval, open the upstream pull request from the fork
+   branch. The template pull request closes when its last unit lands upstream.
+
 ## Tracker
+
+For a reconciled batch, before any fork pull request exists:
+
+- Post the comment that `render` wrote to each gap issue (`gh issue comment <n> --body-file <dir>/issue-<n>.md`).
+  Each starts with `<!-- ccp-reconciliation -->`; when you run it again, edit that comment instead of adding a second one.
+  Leave the template pull requests open.
+- Post `tracker-batch.md` as one batch comment on the tracker issue, set each issue's Action
+  to its units and the link to its reconciliation comment (`tracker_action.py set`, keeping any
+  Action text already there), and run `tracker_action.py counts --apply`.
+- Copy the tracker workbook to `<name>.before-<language>-migration.xlsx`, then run
+  `reconcile_units.py excel --manifest manifest.json --workbook <tracker.xlsx> --apply`. It refreshes
+  the `CCP migration` sheet (one row per source query or model file; the Fork PR, Upstream PR
+  and Status cells you filled are kept) and writes a `CCP units` cell on the per-issue sheets
+  (`Tracking issues`, `Upstream triage`) without changing their other cells.
+
+As fork and upstream pull requests open and merge, fill the Fork PR, Upstream PR and Status
+cells and update the Action as below.
 
 Record the pull request link in the Action column of the tracker with
 `python scripts/tracker_action.py set <issue> "<link>" --apply`. That column belongs to
@@ -830,6 +864,75 @@ Run `apply` once on a clean worktree. It refuses to overwrite existing files, so
 it never destroys hand edits. Edit by hand, then run `check` again.
 
 ## 10. Working in bulk
+
+### Reconcile a language batch before planning
+
+Gap issues of one language often prototype the same query twice, overlap a query that CCP
+already ships, or overlap a draft that is already open upstream. Porting them one by one gives
+duplicate ids, two pull requests that touch the same file, and reviewers who see the same check
+twice. So before `plan-all`, reconcile the batch. The deterministic steps are code
+(`scripts/reconcile_units.py`), and only the decisions are judgment.
+
+1. **Inventory.** Fetch every template pull request head to `refs/prs/<n>` and the open CCP
+   drafts of the language to `refs/prs/<n>` in a CCP clone, then run
+   `reconcile_units.py inventory --template <clone> --language <lang> --pr <pr>=<issue> ... --ccp <ccp clone> --draft <n> ... --stock <github/codeql clone> --out inventory.json`.
+   It lists each query (id, kind, precision, CWEs, tests), each model file and each test
+   `.ext.yml`, and the candidate overlaps with their reasons: `same-name`, `same-id`, `cwe`
+   (exact or family) and `api` (shared types and members in literals and model rows). The
+   candidates are leads to read, not verdicts.
+2. **Decide** in a `decisions.json` you write by hand or with a small script you keep in the
+   session (it is the record of the judgment). Its top level is `language`, `units`, `dropped`,
+   `upstream` and `notes`. A unit has `unit`, `id`, `path`, `group` (`security` or `audit`),
+   `cwe`, `precision`, `sources` (`<pr>:<query stem>`), `workstream`, `note`, and optionally
+   `models` (`source` and `target`), `test_dir`, `extra_files` and `patch_existing`. A dropped
+   entry has `source`, `kind`, `covered_by`, `reason`, `issue` and `pr`. The rules:
+   - **One unit is one fork pull request**: one coherent query, or a query and the model files
+     only it needs. Split a template pull request that holds several unrelated queries; merge
+     queries from different pull requests that detect the same thing (same sink and same
+     weakness) into one unit, using the more complete one as the base and the other's tests as
+     extra cases.
+   - **Patch, do not duplicate.** When a shipped CCP query already covers the weakness, the unit
+     is a patch: `patch_existing` names the shipped file, the unit keeps that file's `@id` and
+     path (shipped ids are not always in today's form; never rename a shipped id), and the
+     template tests go to a new `test_dir` next to the shipped tests.
+   - **Drop** a query only with a `covered_by`: a stock query, a shipped CCP query, or an open
+     upstream draft (add the missed cases to that draft after its review instead of a second
+     query). Synthetic-only patterns and queries that are too imprecise to ship are dropped the
+     same way, with the reason.
+   - **Names**: `githubsecuritylab/<lang id>/<kebab-name>` for security grade and
+     `githubsecuritylab/audit/<lang id>/<kebab-name>` for audit grade (section 3), the path
+     `<pack>/src/security/CWE-NNN/<PascalName>.ql` or `<pack>/src/audit/CWE-NNN/...`, and the
+     file name is the Pascal case of the kebab name (`web-forms-request-forgery` gives
+     `WebFormsRequestForgery.ql`). Prefer the name of the weakness over the name of the
+     prototype (`path-injection-extended`, not `tainted-path-extended`) and avoid a `web/`
+     segment, which the id pattern rejects.
+   - **Model files** get a unit-specific name (`<Library>.<unit topic>.model.yml`) so two units
+     never write the same file. Test `.ext.yml` files that only exercise stock queries are not
+     migrated; say so in `notes`.
+   - **Workstreams**: group units into 4 to 6 workstreams by theme so one session can carry a
+     workstream. No two units may touch the same file. Shared files (`<lang>.qls`,
+     `configs/*.yml`, `qlpack.yml`, the lib pack) stay out of every unit; when a language still
+     needs them, make that its own first unit (`community_packs_onboard.py`).
+   - **Duplicate upstream drafts**: when two open CCP drafts carry the same change, compare the
+     diff, the base branch, the CI and the review state, keep the one with the change, and
+     record the other as the duplicate in `upstream`. Closing an upstream pull request is a
+     maintainer's write; recommend it, do not do it.
+3. **Validate and render.** `reconcile_units.py manifest --inventory inventory.json --decisions decisions.json --out manifest.json --md manifest.md`
+   fails when a template query or model file is in no unit and not dropped, when an id or path
+   breaks the rules, when an id collides with a shipped query that the unit does not patch, or
+   when two units touch the same file. Fix the decisions until it passes. Then
+   `reconcile_units.py render --manifest manifest.json --out-dir <dir>` writes one comment per gap
+   issue and the batch comment for the tracker (see [Tracker](#tracker)).
+4. **Hand off** one fork session per unit (or one per workstream) with the unit's row of the
+   manifest: issues, sources, final id and path, models, tests and the note.
+
+The C# batch of 2026-12-04 is the worked case: 15 issues, 35 template queries (34 names), 8 model
+files and 4 test extensions became 33 units in 5 workstreams. Three units were patches of shipped
+queries (weak password hashing, CORS with credentials, request forgery), one query was dropped for
+an open upstream draft, and the `UnsafeReflection` query of two template pull requests became one
+unit.
+
+### Running the batch
 
 One session can run a single pilot. The backlog is large: `plan-all` splits the issues
 sent to CCP into units, and `summary.json` shows which of them carry a warning that needs
