@@ -46,7 +46,13 @@ The commands live in [`scripts/community_packs_migrate.py`](../scripts/community
 [`scripts/community_packs_onboard.py`](../scripts/community_packs_onboard.py),
 [`scripts/tracker_action.py`](../scripts/tracker_action.py) and
 [`scripts/verify_alerts.py`](../scripts/verify_alerts.py).
-Nothing in the pipeline pushes, opens a pull request or comments. The one script that can write
+The local pipeline below does not push or open pull requests. The opt-in cloud
+flow in [SKILL.md](../SKILL.md#cloud-agent-handoff-fork-first-c-units) is an exception:
+`stage_unit.py` can push to the fork and create an agent task, and `finalize_unit.py`
+can retarget a fork PR and, only with `--confirm-upstream`, publish a signed squash
+from the fork as a ready upstream PR. Its review, cleanup and disclosure gates
+override local-worker draft and unsigned-packet instructions for that flow.
+In the local pipeline the script that can write
 to GitHub is `tracker_action.py` (the tracker's comments), and only with `--apply`;
 `verify_alerts.py` only reads. Publishing is a
 public write and needs a human ([Human gate](#human-gate)). A worker that

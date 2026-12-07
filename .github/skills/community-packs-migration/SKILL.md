@@ -19,14 +19,15 @@ Paths are relative to this skill's directory (`.github/skills/community-packs-mi
 - The triage destination is `github/codeql` (a data extension edit or an unambiguous add, or a
   query with very-high precision and no concerns). Raise it there instead.
 - The pull request spans more than one language. Split it first (`plan` refuses it).
-- You are the Copilot cloud agent. It cannot publish to another repository, and every public
-  write below needs a human.
+- You are the Copilot cloud agent reading the local workflow. Use only your rendered
+  [cloud brief](references/cloud-brief.md) in the fork, never the local publishing steps.
 
 ## Rules that cost the most when missed
 
 1. **Nothing public without a human's approval.** No push, pull request, issue, comment or tracker
-   edit until the human has reviewed the whole diff and every outbound string. The scripts never do
-   it for you.
+   edit until the human has reviewed the whole diff and every outbound string. Running
+   `stage_unit.py` without `--dry-run` authorizes its fork push and agent task.
+   `finalize_unit.py` cannot publish upstream without `--confirm-upstream`.
 2. **Public text is neutral.** It never mentions this repository, its issues or pull requests, the
    tracker, any internal repository, any customer or the synthetic applications. Replace their
    identifiers at plan time (`--replace OLD=NEW`) and deny them at check time. Set `CCP_EXTRA_DENY`
@@ -34,7 +35,8 @@ Paths are relative to this skill's directory (`.github/skills/community-packs-mi
 3. **Never change a pack `version:`.** A release sets every version, and merging never publishes.
    `check` fails on it. (The CCP `CONTRIBUTING.md` still lists a version bump in its checklist. This
    skill does not follow that line.)
-4. **One pull request per gap issue**, opened as a draft. Experimental queries stay in the default
+4. **One pull request per reconciled unit** in the cloud flow, opened ready upstream after the
+   fork gates. The local workflow still opens drafts per gap issue. Experimental queries stay in the default
    suite: do not change what an existing suite selects. `@precision` is the assessed value from
    the triage, never the prototype's.
 5. **A merged query does not run until a config names its pack and a suite selects it.** Adding
@@ -49,10 +51,15 @@ Paths are relative to this skill's directory (`.github/skills/community-packs-mi
    file; the scripts do it). Use the CLI version in `.codeqlversion` of CCP.
 7. **Read Copilot code review in full.** Findings in unchanged code appear only in the review body,
    with no thread. Reply once to each, fix the real ones test first, and stop when a review lists
-   nothing open.
+   nothing open. Cloud finalization requires the latest completed Copilot review on the current
+   head, zero new inline comments in that review, and all earlier Copilot threads resolved.
+   The fork and upstream rulesets auto-request review on pushes and drafts. Only the local
+   finalizer may make one manual fallback request after a missing-review timeout.
 8. **Cost is yours to judge.** The pack's CI runs queries only on tiny databases and `experimental`
    does not keep a query out of the default suite, so `measure` is the only performance check.
-   Record the cost class it reports. A query that is not `low` needs a decision (fix, narrow, audit
+   In the local flow, record the cost class it reports. The cloud flow keeps corpus measurement
+   local and opt-in (`finalize_unit.py --measure-db --measure-out`), and reports when it was not run.
+   A query that is not `low` needs a decision (fix, narrow, audit
    only when it is audit-grade, a maintainer suite change, or withhold) before it leaves draft
    ([guide](references/migration-guide.md), Performance risk).
 9. **Passing tests do not prove detection.** A test database and a scan database can resolve the same
@@ -120,38 +127,124 @@ spec), and `check`, `measure`, `scan` and `baseline` run with the user config hi
 unit has no query to measure; the guide says what replaces it. All options: `--help` on each
 command.
 
-## Handing a unit to the Copilot coding agent in CCP
+## Cloud agent handoff (fork-first C# units)
 
-The maintainer asked (2026-11-24) that work for CCP go to the coding agent (CCA) next time rather than be
-done locally for hours. Do that when the design is clear: a fix with a failing test, a query with its
-cases written down. The agent sees only the repository it runs in, not this one. Write the task yourself,
-with no name of this repository, the tracker or a synthetic application: the weakness, what the query must
-report and must not, the positive and negative cases as code, the contract in
-[the guide](references/migration-guide.md) (ids, metadata, tests, no version change, experimental
-tag), and the Copilot review rule above. Then
-`gh agent-task create -R GitHubSecurityLab/CodeQL-Community-Packs -F <task.md>`. Review the pull
-request as you would your own, and run `scan` against its branch before it leaves draft.
+Use this flow for the remaining reconciled C# units when local concurrent workers
+would overload the machine. Keep diagnosis that needs private scan databases,
+corpus measurement, reconciliation and tracker updates local. Use the local
+workflow for other languages and units requiring interactive diagnosis.
 
-What the agent has and lacks (**checked** 2026-11-24 in its run logs, `gh run view <id> -R
-GitHubSecurityLab/CodeQL-Community-Packs --log`, the `GITHUB_COPILOT_MCP_JSON_FROM_INPUT` value decoded from base64):
+The manifest is local input, not a public artifact. Locate the existing
+`csharp-manifest.json`, or regenerate it with `reconcile_units.py manifest` from
+the reviewed inventory and decisions. Never infer reconciliation decisions just
+to recreate a missing manifest.
 
-- It has the pinned CodeQL CLI, the pack dependencies and the `github/codeql` test stubs, which
-  `.github/workflows/copilot-setup-steps.yml` installs, so it can run `codeql test run` and
-  `codeql query compile`. Its instructions (`.github/copilot-instructions.md`) cover releases and CLI
-  bumps, not writing queries, so the task has to carry the query rules.
-- **It has no CodeQL Development MCP server.** The MCP configuration of its 2026-11-19 run was only the
-  built in Playwright server. The template repository's agent has one (`ql-mcp`: `"type": "local"`,
-  `"command": "codeql-development-mcp-server"`, `"tools": ["*"]`), installed by setup steps: Node 26, then
-  `npm install --global codeql-development-mcp-server@<version>` and `codeql-development-mcp-server-setup-packs`.
-  Giving the CCP agent the same takes a pull request for `copilot-setup-steps.yml` and the MCP configuration
-  in the repository settings (an admin, no API). Neither is done. Look again before relying on it.
-- It cannot see a scan database, the org that scans, or this repository, so the diagnosis that needs them
-  (why a query found nothing live), the tracker, and the check after the release stay local. Give the agent the
-  small reproduction and the cases instead.
-- A Rust test run takes 3 to 4 minutes wherever it runs (the extractor builds the crate and extracts its
-  dependency sources), and the CCP CI runs all of the language's tests when a pull request changes a file that
-  is not a query (8 Rust tests took 17 minutes on 2026-11-24). A hand-off does not make either faster, it moves
-  the wait to a place where nobody is waiting, so ask the agent for one batch of fixes per review round.
+### Stage locally, then launch in the fork
+
+`stage_unit.py` fetches PR files through authenticated `gh` at their head SHA,
+uses the existing planner and copier for layout, metadata, test names and C#
+help conversion, and writes only neutral files to `staging/cs-NN` in the public
+fork. Set private names in `CCP_EXTRA_DENY` in the parent environment. The cloud
+scripts never write this list to a file, diagnostics or brief. Use `--replace`
+for reviewed neutral replacements. Hits abort before the first public write.
+A real launch requires a nonempty private deny list; a dry run reports whether
+it was configured and is not disclosure approval when it was absent.
+
+```powershell
+python scripts\stage_unit.py cs-07 --manifest <work>\csharp-manifest.json --ccp <fork-clone> --work <new-work>\cs-07 --requirements <work>\neutral-requirements.md --dry-run
+# Review the checkout, brief, full diff and planned actions. A real run needs a fresh --work directory.
+python scripts\stage_unit.py cs-07 --manifest <work>\csharp-manifest.json --ccp <fork-clone> --work <new-work>\cs-07-launch --requirements <work>\neutral-requirements.md
+```
+
+`--dry-run` fetches and prepares local files but never commits, pushes or creates
+a task. Every run creates a dedicated worktree and refuses an existing staging
+branch or work directory, so an uncertain remote write is not blindly retried.
+After a dry run, keep its checkout for review; before repeating the same unit,
+remove that dedicated worktree with `git worktree remove <checkout>` and delete
+its local staging branch only after preserving any edits.
+Real staging creates one signed local commit (1Password must be unlocked),
+pushes only to the fork, and invokes:
+
+```powershell
+gh agent-task create -R codeql-forks-felickz/CodeQL-Community-Packs --base staging/cs-07 --custom-agent query-contributor -F <work>\cloud-brief.md
+```
+
+The CLI has no model or effort flag. Use the fork's `query-contributor` profile
+with its configured ql-mcp, not a guessed CLI option. The rendered
+[cloud brief](references/cloud-brief.md) carries the constraints; source
+repository names, PR numbers, tracker text and the manifest never go to the
+agent. Supply neutral behavioral requirements instead of raw triage. Multiple
+source candidates are staged under `.github/ccp-input/alternative-N` for the
+agent to integrate and remove. Patches also put the prototype there, preserving
+the shipped query and libraries on main for the agent to extend; shipped legacy
+ids stay unchanged. `extra_files` name related files already on main and are
+listed in the brief, not guessed source mappings. New unmapped extra files and
+merged shared libraries stop for an explicit plan rather than silently dropping files.
+
+The cloud worker runs behind a firewall with no cross-repository API access,
+can fetch public github.com git refs, and has roughly 59 minutes. It opens a PR
+only in its own fork, based on the staging branch. Its commits are signed by
+GitHub. A human may need to click **Approve and run workflows** on agent pushes.
+No tracker work or corpus build belongs in the cloud task.
+
+### Finalize locally, then publish only with confirmation
+
+Review the agent's complete diff before running local tooling. Use a clean,
+dedicated fork worktree, the local `spec.json` from staging, and the pinned CLI:
+
+```powershell
+python scripts\finalize_unit.py cs-07 --pr <fork-pr> --ccp <dedicated-worktree> --spec <work>\cs-07\spec.json --codeql <cli> --delete-staging
+```
+
+This command **writes to the fork PR**: it retargets it to fork `main` so review
+covers both the staging commit and agent changes. Only after a fresh read
+confirms that base may `--delete-staging` delete `staging/cs-NN`. Deleting a PR
+base first closes the PR. Cleanup is opt-in and should run only once; a failed
+retarget never authorizes deleting the branch.
+
+The fork auto-requests Copilot review on new pushes and drafts, with effort Max.
+The gate passes when **the latest completed Copilot review is on the current
+head SHA, that review added zero new inline comments, and all earlier Copilot
+threads are resolved**. A finding fixed by a push is followed by that new
+head's automatic review. There is no two-clean-rounds-on-one-SHA requirement.
+Reply once to addressed findings and resolve them. Read every review body
+yourself, including body-only findings; the script counts inline comments and
+thread states and cannot judge prose.
+
+The default missing-review timeout is 30 minutes (`--wait-seconds 1800`).
+Only when no Copilot review exists for the current head after that timeout may
+the finalizer make **one** manual request. It writes a local intent marker
+before the API call, so failures and uncertain receipts cannot cause duplicate
+requests on a retry. Keep `--review-state` (by default `review-requests` beside
+the spec) across runs. A pending review or an existing head review with findings
+does not authorize a manual request. After a fallback the finalizer waits for
+one more bounded timeout, then stops if the gate still does not pass.
+
+Local gates scan both sides of the full diff, the fork PR title and body, and
+commit messages without exposing denied terms. They run format, strict compile,
+tests, suites and config checks with the user CodeQL config hidden and
+`--threads=4`. Optional `--measure-db <db> --measure-out <local-dir>` runs corpus
+measurement locally; non-low cost blocks. No upstream write occurs by default.
+Fork `main` must match upstream `main` at the reviewed base, otherwise sync and
+review the resulting diff again.
+
+After human approval, run the same finalization command with:
+
+```powershell
+--confirm-upstream --title "<neutral title>" --upstream-body <work>\upstream-body.md --output-body <work>\upstream-body.final.md
+```
+
+Read the upstream PR template and preserve its headings, comments and checklist
+in the supplied body, including exact validation commands and results when
+requested. The script checks structure (multiple templates stop for a decision),
+adds the fork PR link for full commit history and review discussions, and scans
+the text. This exact fork review link is the only provenance exception.
+It creates a **single signed squash commit** with the gated tree and upstream
+`main` as its sole parent, pushes `contribute/cs-NN-<head>` to the fork, and opens
+a **normal, not draft** PR to upstream `main`. It never pushes to upstream.
+Upstream auto-runs Copilot review on every push, including drafts. Review that
+PR normally. Do not retry an uncertain task or PR creation, inspect GitHub first.
+All tracker updates remain local and separately authorized.
 
 ## References
 
@@ -159,6 +252,8 @@ GitHubSecurityLab/CodeQL-Community-Packs --log`, the `GITHUB_COPILOT_MCP_JSON_FR
   metadata, suites, tests, quality bar, disclosure, human gate, tooling.
 - [references/worker-brief.md](references/worker-brief.md): the operating rules for one delegated
   worker that migrates a single issue into a local branch.
+- [references/cloud-brief.md](references/cloud-brief.md): neutral fork cloud worker template,
+  rendered by `stage_unit.py`; `finalize_unit.py` enforces local publishing gates.
 - [references/verify-detection.md](references/verify-detection.md): after the release, closing the
   loop, counting alerts and timing the scans before and after.
 - `scripts/`: `reconcile_units.py`, `community_packs_migrate.py`, `community_packs_corpus.py`, `community_packs_onboard.py`, `tracker_action.py`,

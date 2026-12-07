@@ -198,7 +198,9 @@ def changed_files(template: Path, pr: int, base: str) -> list[tuple[str, str]]:
     return [(tokens[i], tokens[i + 1]) for i in range(0, len(tokens) - 1, 2) if tokens[i]]
 
 
-def blob(template: Path, pr: int, path: str) -> bytes:
+def blob(template: Path | dict[str, bytes], pr: int, path: str) -> bytes:
+    if isinstance(template, dict):
+        return template[path]
     return git_bytes(template, "show", f"refs/prs/{pr}:{path}")
 
 
@@ -390,7 +392,7 @@ def split_units(template: Path, pr: int, base: str) -> list[tuple[str, list[str]
 IMPORT_RE = re.compile(r"^\s*(?:private\s+)?import\s+([A-Za-z_][\w.]*)", re.M)
 
 
-def shared_libraries(template: Path, pr: int, entries: list, query_dirs: set[str], query_texts: list[str]) -> list[dict]:
+def shared_libraries(template: Path | dict[str, bytes], pr: int, entries: list, query_dirs: set[str], query_texts: list[str]) -> list[dict]:
     """The `.qll` files of the template pack that the queries import and that no query directory owns.
 
     A module `a.B` is the file `a/B.qll` under the pack's `src` directory, so a library keeps that path in
@@ -411,8 +413,10 @@ def shared_libraries(template: Path, pr: int, entries: list, query_dirs: set[str
     return [found[module] for module in sorted(found)]
 
 
-def build_plan(template: Path, pr: int, base: str, triage: dict | None, args: argparse.Namespace) -> dict:
-    entries = [(p, classify(p)) for status, p in changed_files(template, pr, base) if status != "D"]
+def build_plan(template: Path | dict[str, bytes], pr: int, base: str, triage: dict | None, args: argparse.Namespace) -> dict:
+    paths = list(template) if isinstance(template, dict) else [
+        p for status, p in changed_files(template, pr, base) if status != "D"]
+    entries = [(p, classify(p)) for p in paths]
     every_entry = list(entries)
     only = list(getattr(args, "only", None) or [])
     if only:
@@ -833,7 +837,7 @@ def without_duplicate_help(items: list[dict], stem: str) -> list[dict]:
     return [i for i in items if not (PurePosixPath(i["rel"]).name == f"{stem}.md" and f"{stem}.qhelp" in names)]
 
 
-def apply_plan(spec: dict, template: Path, ccp: Path, codeql: Path | None, level: str, bump: bool, force: bool = False) -> dict:
+def apply_plan(spec: dict, template: Path | dict[str, bytes], ccp: Path, codeql: Path | None, level: str, bump: bool, force: bool = False) -> dict:
     if not (ccp / "codeql-workspace.yml").is_file() or not (ccp / ".git").exists():
         raise SystemExit(f"{ccp} is not a Community Packs checkout (no codeql-workspace.yml and .git)")
     pr, language = spec["pr"], spec["language"]
@@ -974,9 +978,19 @@ def lint(ccp: Path, spec: dict, deny: list[str], base: str = "origin/main") -> l
             if not header.value(tag):
                 problems.append(f"{rel}: missing @{tag}")
         qid = header.value("id") or ""
-        if not ID_PATTERN.match(qid):
+        shipped_id = None
+        if q.get("patch_existing"):
+            previous = git_bytes(ccp, "show", f"{base}:{rel}", check=False).decode("utf-8")
+            try:
+                shipped_id = Header(previous).value("id")
+            except ValueError:
+                pass
+        preserve_shipped = bool(shipped_id) and shipped_id == qid == q["id"]
+        if q.get("patch_existing") and not preserve_shipped:
+            problems.append(f"{rel}: a patch must preserve the shipped query id")
+        if not ID_PATTERN.match(qid) and not preserve_shipped:
             problems.append(f"{rel}: @id {qid!r} does not match githubsecuritylab/[audit/]<language>/<kebab-name>")
-        elif f"/{ID_LANGUAGE[spec['language']]}/" not in qid:
+        elif f"/{ID_LANGUAGE[spec['language']]}/" not in qid and not preserve_shipped:
             problems.append(f"{rel}: @id {qid!r} has the wrong language segment for {spec['language']}")
         if qid in others:
             problems.append(f"{rel}: @id {qid} is already used by {others[qid]}")
