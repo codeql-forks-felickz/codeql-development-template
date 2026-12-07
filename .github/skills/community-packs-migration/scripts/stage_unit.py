@@ -243,8 +243,9 @@ def remove_checkout(ccp: Path, checkout: Path, branch: str) -> None:
                  ("branch", "-D", branch)):
         try:
             git(ccp, *args)
-        except RuntimeError:
-            pass  # best effort; a missing worktree or branch is already clean
+        except RuntimeError as exc:
+            # Best effort; a missing worktree or branch is already clean.
+            print(f"cleanup: git {args[0]} skipped: {exc}", file=sys.stderr)
 
 
 def stage_in(args: argparse.Namespace, unit: dict, task: str, branch: str, checkout: Path,
