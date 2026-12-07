@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import finalize_unit as final
 import stage_unit as stage
@@ -27,6 +28,51 @@ NUDGE = ("@copilot Please address every open Copilot code review thread on this 
          "explain why the finding does not apply, reply on the thread with what you did, and "
          "resolve it. Also fix any failing checks on this PR. Then push your changes.\n\n" + MARKER)
 BUSY = {"queued", "in_progress"}
+TEST_ENTRY = re.compile(r'"test":\s*"([^"]+)"')
+FAILED = re.compile(r'"pass":\s*false')
+EXPECTED = re.compile(r'"expected":\s*"([^"]+)"')
+RUNNER_ROOT = re.compile(r"^.*?/work/[^/]+/[^/]+/")
+
+
+def failing_tests(log: str) -> list[str]:
+    """Repository paths of the .expected files (or tests) that failed in a CI log, in order."""
+    records: list[dict] = []
+    for line in log.splitlines():
+        if match := TEST_ENTRY.search(line):
+            records.append({"test": match.group(1), "failed": False, "expected": None})
+        elif records and FAILED.search(line):
+            records[-1]["failed"] = True
+        elif records and (match := EXPECTED.search(line)):
+            records[-1]["expected"] = match.group(1)
+    found: list[str] = []
+    for record in records:
+        path = RUNNER_ROOT.sub("", record["expected"] or record["test"])
+        if record["failed"] and path not in found:
+            found.append(path)
+    return found
+
+
+def test_command(paths: list[str]) -> str:
+    dirs = sorted({str(PurePosixPath(p).parent) for p in paths})
+    return "codeql test run --threads=4 " + " ".join(dirs)
+
+
+def ci_failure_note(urls: list[str]) -> str:
+    """Failing test files from the failed run's log, so the agent fixes them locally first."""
+    run_id = (urls[0].rstrip("/").rsplit("/", 1)[-1]) if urls else ""
+    if not run_id.isdigit():
+        return ""
+    try:
+        log = stage.command("gh", "run", "view", run_id, "-R", stage.FORK, "--log-failed")
+    except RuntimeError:
+        return ""
+    paths = failing_tests(log)
+    if not paths:
+        return ""
+    return ("\n\nCI failed these tests:\n" + "".join(f"- `{p}`\n" for p in paths)
+            + f"\nReproduce and fix locally before pushing (CI takes about 25 minutes):\n"
+            f"`{test_command(paths)}`\nRun every test directory of the query, not only one test, "
+            "and paste the command and final result for the pushed head in the PR description.")
 
 
 def is_nudge(comment: dict) -> bool:
@@ -92,7 +138,9 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
         if action == "stop":
             raise ValueError(f"open Copilot findings or failing checks remain after {limit} requests; a human decides next")
         if action == "nudge":
-            stage.command("gh", "pr", "comment", str(number), "-R", stage.FORK, "--body", NUDGE)
+            note = ci_failure_note(urls) if checks == "fail" else ""
+            body = NUDGE.replace("\n\n" + MARKER, note + "\n\n" + MARKER)
+            stage.command("gh", "pr", "comment", str(number), "-R", stage.FORK, "--body", body)
         elif checks == "approve":
             raise ValueError("fork CI is waiting for 'Approve and run workflows'; approve these runs, "
                              f"then rerun: {' '.join(urls)}")

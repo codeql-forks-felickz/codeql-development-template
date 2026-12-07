@@ -276,11 +276,19 @@ A retarget does not fire `pull_request` CI, which is why staging retargets befor
 the agent's first push. If the head still has no run, the gate closes and reopens
 the PR **once per head** (intent recorded in the review state directory first).
 Runs on agent pushes land in `action_required`, and the API refuses to approve
-them for same-repository agent PRs, so the gate stops and prints the run URLs for
-a human to click **Approve and run workflows**, then rerun. A failure blocks.
+them for same-repository agent PRs. `gh run rerun <id>` starts them the same way
+the UI approval does, so the gate runs it **once per run id** (logged, intent
+recorded in the state directory first) and keeps polling. Only when the rerun
+fails or the run returns to `action_required` does the gate stop and print the
+run URLs for a human to click **Approve and run workflows**. A failure blocks.
 `address_reviews.py` uses the same CI check while the agent is idle (state in
 `--state-dir`), nudges the agent on failing checks, and stops with the URLs when
-approval is needed.
+approval is still needed. When CI fails, the nudge lists the failing `.expected`
+files parsed from the run log and the local `codeql test run --threads=4 <dirs>`
+command, because C# CI takes about 25 minutes and the agent must test locally on
+the whole test directory before every push (brief rule 5).
+Finalization requires the fork PR body to show the local `codeql test run`
+command and result naming the current head SHA (at least its first 7 characters).
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

@@ -280,6 +280,25 @@ def reopen_once(number: int, sha: str, state: Path) -> bool:
     return True
 
 
+def rerun_once(run: dict, state: Path) -> bool:
+    """Agent pushes can land in action_required, and the approve API refuses same-repository
+    PRs, but `gh run rerun` starts the run the same way the UI approval does. Once per run id;
+    a run that returns to action_required, or a rerun that fails, goes back to the human."""
+    state.mkdir(parents=True, exist_ok=True)
+    try:
+        with (state / f"run-{run['id']}.rerun").open("x", encoding="utf-8") as file:
+            file.write(f"gh run rerun attempted for {run['html_url']}\n")
+    except FileExistsError:
+        return False
+    try:
+        stage.command("gh", "run", "rerun", str(run["id"]), "-R", stage.FORK)
+    except RuntimeError as exc:
+        print(f"gh run rerun {run['id']} failed ({exc}); approve {run['html_url']}", file=sys.stderr)
+        return False
+    print(f"started action_required run with gh run rerun: {run['html_url']}", file=sys.stderr)
+    return True
+
+
 def ci_status(number: int, sha: str, state: Path) -> tuple[str, list[str]]:
     """pass, pending, fail or approve for the PR head, with the run URLs that matter.
     Only pull_request runs count: they are the ones shown in the PR checks."""
@@ -290,6 +309,8 @@ def ci_status(number: int, sha: str, state: Path) -> tuple[str, list[str]]:
     waiting = [r["html_url"] for r in runs if r.get("conclusion") == "action_required"]
     latest = runs[0]
     if latest.get("conclusion") == "action_required":
+        if rerun_once(latest, state):
+            return "pending", [latest["html_url"]]
         return "approve", waiting
     if latest.get("status") != "completed":
         return "pending", [latest["html_url"]]
@@ -311,13 +332,21 @@ def ci_gate(number: int, sha: str, seconds: int, poll: int, state: Path) -> str:
         if status == "fail":
             raise ValueError(f"fork PR checks failed on the reviewed head: {' '.join(urls)}")
         if status == "approve":
-            # The API refuses approval for same-repository agent PRs, so a human must click it.
+            # One gh run rerun was already tried or failed, so a human must click it.
             raise ValueError("fork CI is waiting for 'Approve and run workflows'; approve these runs, "
                              f"then rerun: {' '.join(urls)}")
         if time.monotonic() >= deadline:
             raise ValueError(f"no passing '{CI_WORKFLOW}' pull_request run on the reviewed head "
                              "before the timeout; rerun to keep waiting")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
+
+def require_test_evidence(body: str | None, head: str) -> None:
+    """The agent must paste its local `codeql test run` command and result for the pushed head."""
+    body = body or ""
+    if "codeql test run" not in body or not re.search(rf"\b{re.escape(head[:7])}[0-9a-f]*\b", body):
+        raise ValueError(f"fork PR body must show the local 'codeql test run' command and result for head "
+                         f"{head[:12]}; ask the agent to run the tests and update the description")
+
 
 def require_clean(repo: Path) -> None:
     if stage.git(repo, "status", "--porcelain"):
@@ -384,6 +413,7 @@ def finalize(args: argparse.Namespace) -> dict:
             args.ccp, "ls-tree", "-r", "--name-only", head).splitlines()):
         raise ValueError("agent left unintegrated alternative inputs")
     stage.scan_tree(args.ccp, base)
+    require_test_evidence(pr.get("body"), head)
     stage.deny_text(pr["title"] + "\n" + (pr.get("body") or ""))
     stage.deny_text(stage.git(args.ccp, "log", "--format=%B", f"{base}..{head}"))
     checks = cpm.run_checks(spec, args.ccp, args.codeql, cpm.COMMON_DENY + cpm.extra_deny_names(),

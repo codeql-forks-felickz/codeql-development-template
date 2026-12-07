@@ -32,10 +32,15 @@ leave duplicate query ids, obsolete help or tests, or temporary reference files.
    is `.qhelp`; tests use `.qlref` and reviewed `.expected` results. Do not commit
    `.actual`, databases, logs or generated extraction artifacts. If you learn
    results, inspect their diff and explain why it is correct.
-5. Run formatting, strict query and test-query compilation, and focused CodeQL
-   tests. Use the CLI pinned in `.codeqlversion`. Run one heavy command at a time
-   with `--threads=4`. Set `CODEQL_CONFIG_FILE` to an empty file for every CodeQL
-   command. Never override HOME or USERPROFILE.
+5. Run formatting, strict query and test-query compilation, and CodeQL tests.
+   Use the CLI pinned in `.codeqlversion`. Run one heavy command at a time with
+   `--threads=4`. Set `CODEQL_CONFIG_FILE` to an empty file for every CodeQL
+   command. Never override HOME or USERPROFILE. Before **every** push, run
+   `codeql test run --threads=4` on the whole test directory of the unit's query,
+   plus every test directory whose query imports a library you changed. Never
+   push with failing local tests. Paste the exact command, the pushed head commit
+   SHA and the final pass/fail summary in the PR description, and update it on
+   each push. CI takes about 25 minutes, so it is a final check, not the test loop.
 6. Make sure the query is selected by the suite for its group and its pack is
    named in the published configs. Do not add a config reference to an
    unpublished pack or suite. Report a blocker rather than guessing.

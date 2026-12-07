@@ -21,7 +21,8 @@ def review(number, head="head", body="Copilot reviewed the changes and generated
 def pr(base="main", sha="head"):
     return {"state": "open", "draft": False, "head": {"sha": sha, "ref": "copilot/unit", "repo": {"full_name": stage.FORK}},
             "base": {"ref": base, "sha": "base", "repo": {"full_name": stage.FORK}},
-            "html_url": f"https://github.com/{stage.FORK}/pull/1", "title": "Neutral query", "body": ""}
+            "html_url": f"https://github.com/{stage.FORK}/pull/1", "title": "Neutral query",
+            "body": f"`codeql test run --threads=4 csharp/test/x` on {sha}: PASS"}
 
 
 class ReviewGate(unittest.TestCase):
@@ -194,12 +195,23 @@ class ForkCi(unittest.TestCase):
             self.assertEqual(final.ci_gate(1, "head", 60, 1, Path("unused")), "https://ci/run/1")
         run.assert_not_called()
 
-    def test_approval_and_failure_stop_with_run_urls(self):
+    def test_action_required_is_rerun_once_then_left_to_a_human(self):
         waiting = {"workflow_runs": [self.run_(conclusion="action_required", run_id=2),
                                      self.run_(conclusion="action_required")]}
-        with patch.object(stage, "gh_json", return_value=waiting):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(stage, "gh_json", return_value=waiting), \
+                patch.object(stage, "command") as run, patch.object(final.time, "sleep"):
             with self.assertRaisesRegex(ValueError, "Approve and run workflows.*run/2 https://ci/run/1"):
-                final.ci_gate(1, "head", 60, 1, Path("unused"))
+                final.ci_gate(1, "head", 60, 1, Path(tmp))
+        self.assertEqual([c.args[:4] for c in run.call_args_list], [("gh", "run", "rerun", "2")])
+
+    def test_failed_rerun_stops_with_run_urls(self):
+        waiting = {"workflow_runs": [self.run_(conclusion="action_required")]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(stage, "gh_json", return_value=waiting), \
+                patch.object(stage, "command", side_effect=RuntimeError("403")):
+            with self.assertRaisesRegex(ValueError, "Approve and run workflows.*run/1"):
+                final.ci_gate(1, "head", 60, 1, Path(tmp))
+
+    def test_failure_stops_with_run_url(self):
         with patch.object(stage, "gh_json", return_value={"workflow_runs": [self.run_(conclusion="failure")]}):
             with self.assertRaisesRegex(ValueError, "failed.*run/1"):
                 final.ci_gate(1, "head", 60, 1, Path("unused"))
@@ -212,6 +224,13 @@ class ForkCi(unittest.TestCase):
                     self.assertEqual(final.ci_status(1, "head", Path(tmp)), ("pending", []))
             self.assertEqual([c.args[2] for c in run.call_args_list], ["close", "reopen"])
 class Publishing(unittest.TestCase):
+    def test_pr_body_must_show_local_test_evidence_for_the_head(self):
+        head = "0c84280a1b2c3d4e5f60718293a4b5c6d7e8f901"
+        final.require_test_evidence(f"Head 0c84280a: `codeql test run --threads=4 csharp/test/x` PASS 10/10", head)
+        for body in [None, "codeql test run passed on 1234567", f"tested {head}"]:
+            with self.assertRaisesRegex(ValueError, "codeql test run"):
+                final.require_test_evidence(body, head)
+
     def test_template_structure_is_required_in_order(self):
         template = "## Summary\n<!-- keep -->\n## Tests\n- [ ] Validated\n"
         with patch.object(stage, "git", side_effect=[".github/pull_request_template.md", template]):

@@ -65,6 +65,34 @@ class Decide(unittest.TestCase):
 
 
 class AgentState(unittest.TestCase):
+    LOG = "\n".join(f"Validate test results\tValidate test results\t2026-12-07T21:25:21Z {line}" for line in [
+        "PASS 8/10", "ERROR: The following tests failed:", "{",
+        '  "test": "/home/runner/work/Packs/Packs/csharp/test/security/CWE-942/Credentials.qlref",',
+        '  "pass": false,', '  "failureStage": "RESULT",',
+        '  "expected": "/home/runner/work/Packs/Packs/csharp/test/security/CWE-942/Credentials.expected",',
+        '  "diff": ["-| a |", "+| b |"]', "}", "{",
+        '  "test": "/home/runner/work/Packs/Packs/csharp/test/security/CWE-942/Other.qlref",',
+        '  "pass": true,', "}", "{",
+        '  "test": "/home/runner/work/Packs/Packs/csharp/test/audit/Broken.qlref",',
+        '  "pass": false,', '  "failureStage": "COMPILATION",', "}"])
+
+    def test_failing_expected_files_and_test_dirs_are_parsed_from_the_ci_log(self):
+        paths = addr.failing_tests(self.LOG)
+        self.assertEqual(paths, ["csharp/test/security/CWE-942/Credentials.expected",
+                                 "csharp/test/audit/Broken.qlref"])
+        self.assertEqual(addr.test_command(paths),
+                         "codeql test run --threads=4 csharp/test/audit csharp/test/security/CWE-942")
+
+    def test_failure_note_names_the_tests_and_ignores_unreadable_logs(self):
+        with patch.object(stage, "command", return_value=self.LOG) as run:
+            note = addr.ci_failure_note(["https://github.com/o/r/actions/runs/47916108109"])
+        self.assertEqual(run.call_args.args[:4], ("gh", "run", "view", "47916108109"))
+        self.assertIn("`csharp/test/security/CWE-942/Credentials.expected`", note)
+        self.assertIn("codeql test run --threads=4 csharp/test/audit", note)
+        with patch.object(stage, "command", side_effect=RuntimeError("gone")):
+            self.assertEqual(addr.ci_failure_note(["https://ci/runs/1"]), "")
+        self.assertEqual(addr.ci_failure_note([]), "")
+
     def test_busy_matches_this_pr_only_and_drops_the_inherited_token(self):
         url = pr()["html_url"]
         tasks = [{"pullRequestUrl": url, "state": "idle"},
