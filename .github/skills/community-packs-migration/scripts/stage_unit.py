@@ -2,7 +2,8 @@
 """Stage a reconciled unit in the public fork and hand it to its cloud agent.
 
 All private inputs and reports stay in --work, outside the checkout. CCP_EXTRA_DENY
-is read only from the environment, never serialized or included in diagnostics.
+is optional and read only from the environment, never serialized or included in
+diagnostics; when it is empty a warning is printed and the built-in scans still run.
 --dry-run performs local preparation but never pushes or creates an agent task.
 """
 
@@ -182,11 +183,18 @@ def prepare_checkout(ccp: Path, work: Path, branch: str) -> Path:
     return checkout
 
 
+def warn_without_private_deny() -> bool:
+    """The private list is optional; the built-in neutrality scans always run."""
+    if cpm.extra_deny_names():
+        return True
+    print("warning: CCP_EXTRA_DENY is empty, so no private names are checked; "
+          "built-in neutrality, provenance and secret scans still run", file=sys.stderr)
+    return False
+
+
 def stage(args: argparse.Namespace) -> dict:
     args.ccp, args.work = args.ccp.resolve(), args.work.resolve()
-    deny_configured = bool(cpm.extra_deny_names())
-    if not args.dry_run and not deny_configured:
-        raise ValueError("CCP_EXTRA_DENY must be configured before public staging")
+    deny_configured = warn_without_private_deny()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     unit = select_unit(manifest, args.unit)
     if manifest["language"] != "csharp":

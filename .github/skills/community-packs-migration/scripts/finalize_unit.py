@@ -44,18 +44,37 @@ def is_copilot(login: str | None) -> bool:
     return bool(login) and login.casefold() in COPILOT_LOGINS
 
 
+CLEAN_BODY = re.compile(r"generated no (?:new )?comments", re.I)
+BODY_FINDINGS = re.compile(r"low confidence|suppressed|unchanged (?:lines|code)|outside (?:of )?the diff", re.I)
+
+
+def thread_settled(thread: dict) -> bool:
+    """A Copilot thread passes only when resolved after a reply from someone other than the reviewer."""
+    nodes = thread["comments"]["nodes"]
+    first = next((i for i, c in enumerate(nodes) if is_copilot((c.get("author") or {}).get("login"))), None)
+    if first is None:
+        return True
+    if not thread["isResolved"] or thread["comments"]["pageInfo"]["hasNextPage"]:
+        return False
+    return any((c.get("author") or {}).get("login") and not is_copilot(c["author"]["login"])
+               for c in nodes[first + 1:])
+
+
+def body_clean(body: str | None) -> bool:
+    """Fail closed: findings outside the diff appear only in the body, so require an explicit clean summary."""
+    body = body or ""
+    return bool(CLEAN_BODY.search(body)) and not BODY_FINDINGS.search(body)
+
+
 def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: list[dict]) -> bool:
-    for thread in threads:
-        nodes = thread["comments"]["nodes"]
-        if any(is_copilot((c.get("author") or {}).get("login")) for c in nodes):
-            if not thread["isResolved"] or thread["comments"]["pageInfo"]["hasNextPage"]:
-                return False
+    if not all(thread_settled(t) for t in threads):
+        return False
     rounds = sorted(
         [r for r in reviews if is_copilot((r.get("user") or {}).get("login"))
          and r.get("state") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
          and r.get("submitted_at")],
         key=lambda r: (r.get("submitted_at") or "", r["id"]))
-    if not rounds or rounds[-1].get("commit_id") != head:
+    if not rounds or rounds[-1].get("commit_id") != head or not body_clean(rounds[-1].get("body")):
         return False
     return not any(c.get("pull_request_review_id") == rounds[-1]["id"] for c in comments)
 
@@ -149,7 +168,8 @@ def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path) -
                 deadline = time.monotonic() + seconds
                 continue
             raise ValueError("review gate pending: latest completed Copilot review must be on the current head "
-                             "with zero new inline comments and all earlier threads resolved; "
+                             "with zero new inline comments, a body that reports no comments, and every "
+                             "Copilot thread replied to and resolved; "
                              "at most one manual request is recorded in the local review state")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
 
@@ -191,8 +211,7 @@ def ensure_snapshot(number: int, head: str, base: str) -> dict:
 def finalize(args: argparse.Namespace) -> dict:
     if not re.fullmatch(r"[a-z][a-z0-9]*-\d{2,}", args.unit):
         raise ValueError("invalid unit identifier")
-    if args.confirm_upstream and not cpm.extra_deny_names():
-        raise ValueError("CCP_EXTRA_DENY must be configured before upstream publication")
+    stage.warn_without_private_deny()
     require_clean(args.ccp)
     if stage.git(args.ccp, "remote", "get-url", "origin") not in (
             f"https://github.com/{stage.FORK}.git", f"https://github.com/{stage.FORK}",

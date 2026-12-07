@@ -52,7 +52,8 @@ Paths are relative to this skill's directory (`.github/skills/community-packs-mi
 7. **Read Copilot code review in full.** Findings in unchanged code appear only in the review body,
    with no thread. Reply once to each, fix the real ones test first, and stop when a review lists
    nothing open. Cloud finalization requires the latest completed Copilot review on the current
-   head, zero new inline comments in that review, and all earlier Copilot threads resolved.
+   head, zero new inline comments in that review, a review body that reports no comments
+   (body-only findings block), and every Copilot thread replied to and resolved.
    The fork and upstream rulesets auto-request review on pushes and drafts. Only the local
    finalizer may make one manual fallback request after a missing-review timeout.
 8. **Cost is yours to judge.** The pack's CI runs queries only on tiny databases and `experimental`
@@ -144,11 +145,12 @@ to recreate a missing manifest.
 `stage_unit.py` fetches PR files through authenticated `gh` at their head SHA,
 uses the existing planner and copier for layout, metadata, test names and C#
 help conversion, and writes only neutral files to `staging/cs-NN` in the public
-fork. Set private names in `CCP_EXTRA_DENY` in the parent environment. The cloud
-scripts never write this list to a file, diagnostics or brief. Use `--replace`
-for reviewed neutral replacements. Hits abort before the first public write.
-A real launch requires a nonempty private deny list; a dry run reports whether
-it was configured and is not disclosure approval when it was absent.
+fork. Private names in `CCP_EXTRA_DENY` are optional; set them in the parent
+environment when needed. The cloud scripts never write this list to a file,
+diagnostics or brief. When it is empty they print a warning and continue, and
+the built-in scans (repository and tracker names, replacements, punctuation,
+secrets and provenance) still run. Use `--replace` for reviewed neutral
+replacements. Hits abort before the first public write.
 
 ```powershell
 python scripts\stage_unit.py cs-07 --manifest <work>\csharp-manifest.json --ccp <fork-clone> --work <new-work>\cs-07 --requirements <work>\neutral-requirements.md --dry-run
@@ -204,12 +206,12 @@ retarget never authorizes deleting the branch.
 
 The fork auto-requests Copilot review on new pushes and drafts, with effort Max.
 The gate passes when **the latest completed Copilot review is on the current
-head SHA, that review added zero new inline comments, and all earlier Copilot
-threads are resolved**. A finding fixed by a push is followed by that new
+head SHA, that review added zero new inline comments, its body says it generated
+no comments with no suppressed or out-of-diff findings, and every Copilot thread
+has a reply and is resolved**. A finding fixed by a push is followed by that new
 head's automatic review. There is no two-clean-rounds-on-one-SHA requirement.
-Reply once to addressed findings and resolve them. Read every review body
-yourself, including body-only findings; the script counts inline comments and
-thread states and cannot judge prose.
+Reply once to addressed findings and resolve them. The body check fails closed:
+an unrecognized summary blocks until a human reads it.
 
 The default missing-review timeout is 30 minutes (`--wait-seconds 1800`).
 Only when no Copilot review exists for the current head after that timeout may

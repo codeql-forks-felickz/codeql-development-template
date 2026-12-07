@@ -31,20 +31,29 @@ class ReviewGate(unittest.TestCase):
         self.assertTrue(final.review_gate("head", [review(1, "old"), review(2)], [], []))
         self.assertFalse(final.review_gate("head", [review(1, "old")], [], []))
 
-    def test_gate_counts_inline_comments_not_unreliable_summary_phrases(self):
-        self.assertTrue(final.review_gate("head", [review(1, body="Reviewed 4 files.")], [], []))
+    def test_body_only_findings_block_a_round_without_inline_comments(self):
+        self.assertFalse(final.review_gate("head", [review(1, body="Reviewed 4 files.")], [], []))
+        self.assertFalse(final.review_gate("head", [review(1, body="Copilot reviewed 4 files and generated "
+                                                     "no new comments.\n<details>Comments suppressed due to low "
+                                                     "confidence (1)</details>")], [], []))
+        self.assertFalse(final.review_gate("head", [review(1, body="Copilot reviewed 2 files and generated "
+                                                     "1 comment.")], [], []))
+        self.assertTrue(final.review_gate("head", [review(1, body="Copilot reviewed 4 files and generated "
+                                                    "no new comments.")], [], []))
         self.assertFalse(final.review_gate("head", [], [], []))
 
     def test_inline_findings_disqualify_an_otherwise_clean_round(self):
         comments = [{"pull_request_review_id": 2, "user": {"login": BOT}}]
         self.assertFalse(final.review_gate("head", [review(1), review(2)], [], comments))
 
-    def test_historical_copilot_thread_must_be_resolved(self):
+    def test_historical_copilot_thread_must_be_replied_to_and_resolved(self):
         thread = {"isResolved": False, "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
             {"author": {"login": BOT}, "body": "Please fix this."}]}}
         rounds = [review(1), review(2)]
         self.assertFalse(final.review_gate("head", rounds, [thread], []))
         thread["isResolved"] = True
+        self.assertFalse(final.review_gate("head", rounds, [thread], []))
+        thread["comments"]["nodes"].append({"author": {"login": "Copilot"}, "body": "Fixed in abc."})
         self.assertTrue(final.review_gate("head", rounds, [thread], []))
 
     def test_pending_dismissed_and_other_bots_do_not_count(self):
@@ -178,7 +187,7 @@ class Publishing(unittest.TestCase):
                 if argv[0] == "commit-tree":
                     return "squash"
                 return ""
-            with patch.dict(os.environ, {"CCP_EXTRA_DENY": "PrivateFixtureName"}), \
+            with patch.dict(os.environ, {"CCP_EXTRA_DENY": ""}), \
                     patch.object(stage, "git", side_effect=git), \
                     patch.object(stage, "command", return_value="https://github.com/upstream/repo/pull/2") as cmd, \
                     patch.object(stage, "gh_json", return_value={"sha": "base"}), \

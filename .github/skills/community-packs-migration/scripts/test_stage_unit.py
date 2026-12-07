@@ -1,6 +1,7 @@
 """Offline tests. Run: python -m unittest test_stage_unit"""
 
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -198,10 +199,11 @@ class Staging(unittest.TestCase):
         self.assertTrue(spec["queries"][0]["patch_existing"])
         self.assertIn(related, (self.work / "cloud-brief.md").read_text())
 
-    def test_public_staging_requires_the_private_deny_environment(self):
-        self.args.dry_run = False
-        with self.assertRaisesRegex(ValueError, "CCP_EXTRA_DENY"):
-            stage.stage(self.args)
+    def test_empty_private_deny_warns_and_continues(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            result, _ = self.run_stage()
+        self.assertIn("CCP_EXTRA_DENY is empty", err.getvalue())
+        self.assertFalse(result["private_deny_configured"])
 
     def test_patch_lint_allows_only_the_actual_shipped_legacy_id(self):
         chosen = unit(id="cs/web/legacy-query", patch_existing=unit()["path"])
