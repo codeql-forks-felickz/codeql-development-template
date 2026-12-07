@@ -19,7 +19,7 @@ def review(number, head="head", body="Copilot reviewed the changes and generated
 
 
 def pr(base="main", sha="head"):
-    return {"state": "open", "draft": False, "head": {"sha": sha, "repo": {"full_name": stage.FORK}},
+    return {"state": "open", "draft": False, "head": {"sha": sha, "ref": "copilot/unit", "repo": {"full_name": stage.FORK}},
             "base": {"ref": base, "sha": "base", "repo": {"full_name": stage.FORK}},
             "html_url": f"https://github.com/{stage.FORK}/pull/1", "title": "Neutral query", "body": ""}
 
@@ -67,6 +67,28 @@ class ReviewGate(unittest.TestCase):
         self.assertFalse(final.review_gate("head", [review(1)], [], findings))
         self.assertTrue(final.review_gate("new", [review(1), review(2, "new")], [], findings))
 
+    def test_round_must_postdate_the_retarget_even_on_the_same_head(self):
+        since = "2026-12-07T12:05:00Z"
+        self.assertFalse(final.review_gate("head", [review(4)], [], [], since))
+        self.assertFalse(final.review_gate("head", [review(5)], [], [], since))
+        self.assertTrue(final.review_gate("head", [review(4), review(6)], [], [], since))
+
+    def test_current_summary_format_needs_approval_and_no_missed_or_deferred_issues(self):
+        changed = ("<details>\n<summary><strong>What changed in this PR</strong></summary>\n\n"
+                   "Adds a check that defers to a human review helper.\n</details>\n")
+        clean = ("<!-- ccr-overview-v2 -->\n\n### \U0001f7e2 Approval recommended\n\nNo active review issues.\n\n"
+                 "**No open issues** \U0001f389\n\n" + changed)
+        self.assertTrue(final.body_clean(clean))
+        missed = clean.replace("Approval recommended", "Needs a closer look") + (
+            "<details>\n<summary><strong>2 previously missed issues</strong></summary>\nx\n</details>\n")
+        self.assertFalse(final.body_clean(missed))
+        self.assertFalse(final.body_clean(clean + "<details><summary><strong>1 previously missed issue"
+                                                  "</strong></summary></details>"))
+        self.assertFalse(final.body_clean(clean.replace("Approval recommended", "Changes recommended")))
+        self.assertFalse(final.body_clean(clean.replace("No active review issues.",
+                                                        "Deferred to a human reviewer.")))
+        self.assertFalse(final.body_clean(clean.replace("**No open issues**", "**2 open issues**")))
+
 
 class Retargeting(unittest.TestCase):
     def test_retarget_is_confirmed_before_staging_deletion(self):
@@ -111,6 +133,16 @@ class Retargeting(unittest.TestCase):
             self.assertIn("POST", run.call_args.args)
             self.assertIn("reviewers[]=copilot-pull-request-reviewer[bot]", run.call_args.args)
 
+    def test_pre_retarget_head_review_allows_the_manual_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(final, "read_pr", return_value=pr()), \
+                    patch.object(final, "read_reviews", return_value=False), \
+                    patch.object(final, "api_pages", return_value=[review(1)]), \
+                    patch.object(stage, "command") as run:
+                with self.assertRaisesRegex(ValueError, "after the retarget"):
+                    final.wait_reviews(1, "cs-07", 0, 60, Path(tmp), "2026-12-07T12:30:00Z")
+            self.assertEqual(run.call_count, 1)
+
     def test_failed_review_request_is_not_repeated_after_an_uncertain_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(stage, "command", side_effect=RuntimeError("uncertain")) as run:
@@ -118,6 +150,28 @@ class Retargeting(unittest.TestCase):
                     final.request_review_once(1, "head", Path(tmp))
                 self.assertFalse(final.request_review_once(1, "head", Path(tmp)))
             self.assertEqual(run.call_count, 1)
+
+
+class ForkCi(unittest.TestCase):
+    def run_(self, status, conclusion=None, sha="head"):
+        return {"id": 1, "head_sha": sha, "status": status, "conclusion": conclusion,
+                "created_at": "2026-12-07T12:00:00Z", "html_url": "https://ci/run/1"}
+
+    def test_dispatches_once_per_head_and_waits_for_success(self):
+        answers = [{"workflow_runs": []}, {"workflow_runs": [self.run_("in_progress")]},
+                   {"workflow_runs": [self.run_("completed", "success")]}]
+        with patch.object(stage, "gh_json", side_effect=answers), \
+                patch.object(stage, "command") as run, patch.object(final.time, "sleep"):
+            self.assertEqual(final.ci_gate("copilot/unit", "head", 60, 1), "https://ci/run/1")
+        run.assert_called_once_with("gh", "workflow", "run", "ci.yml", "-R", stage.FORK,
+                                    "--ref", "copilot/unit")
+
+    def test_existing_run_for_head_is_reused_and_failure_blocks(self):
+        failed = {"workflow_runs": [self.run_("completed", "failure"), self.run_("completed", "success", "old")]}
+        with patch.object(stage, "gh_json", return_value=failed), patch.object(stage, "command") as run:
+            with self.assertRaisesRegex(ValueError, "failure"):
+                final.ci_gate("copilot/unit", "head", 60, 1)
+        run.assert_not_called()
 
 
 class Publishing(unittest.TestCase):
@@ -141,7 +195,7 @@ class Publishing(unittest.TestCase):
             spec = root / "spec.json"
             spec.write_text("{}")
             args = argparse.Namespace(unit="cs-07", ccp=root, pr=1, spec=spec, codeql=Path("codeql"),
-                                       delete_staging=False, wait_seconds=0, poll_seconds=60,
+                                       delete_staging=False, wait_seconds=0, poll_seconds=60, ci_seconds=0,
                                        measure_db=None, confirm_upstream=False, review_state=root.parent / "review-state")
             calls = []
             def git(repo, *argv):
@@ -155,6 +209,8 @@ class Publishing(unittest.TestCase):
                     patch.object(stage, "git", side_effect=git), \
                     patch.object(stage, "command") as command, \
                     patch.object(final, "retarget", return_value=pr()), \
+                    patch.object(final, "retarget_time", return_value=None), \
+                    patch.object(final, "ci_gate", return_value="https://ci/run"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
                     patch.object(stage, "scan_tree"), \
@@ -174,7 +230,7 @@ class Publishing(unittest.TestCase):
             repo.mkdir()
             args = argparse.Namespace(
                 unit="cs-07", ccp=repo, pr=1, spec=spec, codeql=Path("codeql"),
-                delete_staging=False, wait_seconds=0, poll_seconds=60, measure_db=None,
+                delete_staging=False, wait_seconds=0, poll_seconds=60, ci_seconds=0, measure_db=None,
                 confirm_upstream=True, upstream_body=body, title="Add a neutral query",
                 output_body=root / "final.md", review_state=None)
             calls = []
@@ -192,6 +248,8 @@ class Publishing(unittest.TestCase):
                     patch.object(stage, "command", return_value="https://github.com/upstream/repo/pull/2") as cmd, \
                     patch.object(stage, "gh_json", return_value={"sha": "base"}), \
                     patch.object(final, "retarget", return_value=pr()), \
+                    patch.object(final, "retarget_time", return_value=None), \
+                    patch.object(final, "ci_gate", return_value="https://ci/run"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
                     patch.object(final, "read_reviews", return_value=True), \

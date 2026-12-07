@@ -13,7 +13,9 @@ import argparse
 import base64
 import copy
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -28,8 +30,14 @@ SOURCE = "codeql-forks-felickz/codeql-development-template"
 TRAILER = "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
 
 
-def command(*args: str, cwd: Path | None = None) -> str:
-    proc = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+def oauth_env() -> dict[str, str]:
+    """gh agent-task needs gh's own OAuth login; an inherited token makes it refuse."""
+    return {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+
+
+def command(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+    proc = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env)
     if proc.returncode:
         if args[0] == "git" and ("commit" in args or "commit-tree" in args) and re.search(
                 r"sign(?:ing)? failed|failed to fill whole buffer|1password|op-ssh-sign",
@@ -127,13 +135,25 @@ def fetch_files(pr: int) -> dict[str, bytes]:
     return files
 
 
+def source_query(files: dict[str, bytes], stem: str) -> str:
+    matches = [p for p in files if cpm.classify(p)["kind"] == "query" and PurePosixPath(p).stem == stem]
+    if len(matches) != 1:
+        raise ValueError("source key must name exactly one query file")
+    return matches[0]
+
+
 def unit_plan(unit: dict, files: dict[str, bytes], key: str, replacements: list[str]) -> dict:
     pr, stem = key.split(":", 1)
+    # The key names the query file, whose directory may differ from its stem (grouped queries).
+    source = source_query(files, stem)
+    directory = cpm.classify(source)["dir"]
     options = argparse.Namespace(
-        only=[stem], precision=unit["precision"], experimental=True, placement=unit["group"],
-        cwe=f"CWE-{int(unit['cwe']):03d}", id_name=unit["id"].split("/")[-1],
+        only=sorted({directory, stem}), precision=unit["precision"], experimental=True,
+        placement=unit["group"], cwe=f"CWE-{int(unit['cwe']):03d}", id_name=unit["id"].split("/")[-1],
         replace=replacements)
     spec = cpm.build_plan(files, int(pr), "origin/main", None, options)
+    spec["queries"] = [q for q in spec["queries"] if q["source"] == source]
+    spec["tests"] = [t for t in spec["tests"] if t["source_dir"] in (directory, stem)]
     if len(spec["queries"]) != 1:
         raise ValueError("source key must select exactly one query")
     query = spec["queries"][0]
@@ -204,6 +224,31 @@ def stage(args: argparse.Namespace) -> dict:
     deny_text(task)
     branch = f"staging/{args.unit}"
     checkout = prepare_checkout(args.ccp, args.work, branch)
+    pushed = False
+    try:
+        result = stage_in(args, unit, task, branch, checkout, deny_configured)
+        pushed = not args.dry_run
+    finally:
+        # A dry run, or any failure before the push, leaves no worktree or local branch behind,
+        # so a later real run can create them again.
+        if not pushed:
+            remove_checkout(args.ccp, checkout, branch)
+            if args.dry_run:
+                print(f"dry run: removed worktree {checkout} and local branch {branch}", file=sys.stderr)
+    return result
+
+
+def remove_checkout(ccp: Path, checkout: Path, branch: str) -> None:
+    for args in (("worktree", "remove", "--force", str(checkout)), ("worktree", "prune"),
+                 ("branch", "-D", branch)):
+        try:
+            git(ccp, *args)
+        except RuntimeError:
+            pass  # best effort; a missing worktree or branch is already clean
+
+
+def stage_in(args: argparse.Namespace, unit: dict, task: str, branch: str, checkout: Path,
+             deny_configured: bool) -> dict:
     for path in unit.get("extra_files", []):
         if not (checkout / path).is_file() or not git(checkout, "ls-files", "--", path):
             raise ValueError("extra_files must already exist in fork main; new files need a source mapping")
@@ -257,10 +302,16 @@ def stage(args: argparse.Namespace) -> dict:
         if not cpm.commit_has_signature(checkout, git(checkout, "rev-parse", "HEAD")):
             raise ValueError("signed commit required; no push was attempted")
         command(*actions[0], cwd=checkout)
-        receipt = command(*actions[1], cwd=checkout)
+        try:
+            receipt = command(*actions[1], cwd=checkout, env=oauth_env())
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"{branch} was already pushed to the fork, but the agent task was not created ({exc}). "
+                "Do not rerun staging. Create the task manually with gh's own login (no GH_TOKEN): "
+                + shlex.join(actions[1])) from None
         (args.work / "agent-task-receipt.txt").write_text(receipt + "\n", encoding="utf-8")
     return {"dry_run": args.dry_run, "private_deny_configured": deny_configured,
-            "branch": branch, "checkout": str(checkout),
+            "branch": branch, "checkout": str(checkout), "checkout_removed": args.dry_run,
             "spec": str(args.work / "spec.json"), "planned_actions": actions}
 
 

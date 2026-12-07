@@ -205,6 +205,52 @@ class Staging(unittest.TestCase):
         self.assertIn("CCP_EXTRA_DENY is empty", err.getvalue())
         self.assertFalse(result["private_deny_configured"])
 
+    def test_dry_run_removes_its_worktree_and_local_branch(self):
+        worktree = self.root / "staged"
+        fixture_git(self.checkout, "worktree", "add", "-q", "-b", "staging/cs-07", str(worktree), "origin/main")
+        with patch.object(stage, "prepare_checkout", return_value=worktree), \
+                patch.object(stage, "fetch_files", return_value=source_files()):
+            result = stage.stage(self.args)
+        self.assertTrue(result["checkout_removed"])
+        self.assertFalse(worktree.exists())
+        self.assertEqual(fixture_git(self.checkout, "branch", "--list", "staging/cs-07"), "")
+        self.assertTrue((self.work / "spec.json").exists())
+
+    def test_task_failure_after_push_says_so_and_drops_the_inherited_token(self):
+        self.args.dry_run = False
+        original, seen = stage.command, {}
+        def fake(*args, cwd=None, env=None):
+            if "push" in args:
+                return ""
+            if "agent-task" in args:
+                seen["env"] = env
+                raise RuntimeError("gh agent-task failed (exit 1); inspect locally")
+            return original(*args, cwd=cwd, env=env)
+        original_git = stage.git
+        def no_commit(repo, *args):
+            return "" if "commit" in args or "add" in args else original_git(repo, *args)
+        with patch.dict(os.environ, {"GH_TOKEN": "fixture-token"}), \
+                patch.object(stage, "prepare_checkout", return_value=self.checkout), \
+                patch.object(stage, "fetch_files", return_value=source_files()), \
+                patch.object(stage.cpm, "commit_has_signature", return_value=True), \
+                patch.object(stage, "git", side_effect=no_commit), \
+                patch.object(stage, "command", side_effect=fake):
+            with self.assertRaises(RuntimeError) as caught:
+                stage.stage(self.args)
+        self.assertIn("already pushed", str(caught.exception))
+        self.assertIn("gh agent-task create", str(caught.exception))
+        self.assertNotIn("GH_TOKEN", seen["env"])
+
+    def test_source_key_selects_a_grouped_query_by_file_stem(self):
+        files = source_files()
+        text = files.pop("languages/csharp/custom/src/Original/Original.ql")
+        files["languages/csharp/custom/src/Shared/First.ql"] = text
+        files["languages/csharp/custom/src/Shared/Second.ql"] = text.replace(b"cs/original", b"cs/second")
+        spec = stage.unit_plan(unit(), files, "1:First", [])
+        self.assertEqual([q["source"] for q in spec["queries"]], ["languages/csharp/custom/src/Shared/First.ql"])
+        with self.assertRaisesRegex(ValueError, "exactly one query file"):
+            stage.unit_plan(unit(), files, "1:Missing", [])
+
     def test_patch_lint_allows_only_the_actual_shipped_legacy_id(self):
         chosen = unit(id="cs/web/legacy-query", patch_existing=unit()["path"])
         spec = stage.unit_plan(chosen, source_files(), "1:Original", [])

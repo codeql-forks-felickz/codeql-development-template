@@ -161,15 +161,21 @@ python scripts\stage_unit.py cs-07 --manifest <work>\csharp-manifest.json --ccp 
 `--dry-run` fetches and prepares local files but never commits, pushes or creates
 a task. Every run creates a dedicated worktree and refuses an existing staging
 branch or work directory, so an uncertain remote write is not blindly retried.
-After a dry run, keep its checkout for review; before repeating the same unit,
-remove that dedicated worktree with `git worktree remove <checkout>` and delete
-its local staging branch only after preserving any edits.
+A dry run, and any run that fails before the push, removes its dedicated
+worktree and local `staging/cs-NN` branch when it ends; the rendered brief,
+spec and planned actions stay in `--work`. Keep a dry run's `--work` directory
+for review and give the real run a new one.
 Real staging creates one signed local commit (1Password must be unlocked),
 pushes only to the fork, and invokes:
 
 ```powershell
 gh agent-task create -R codeql-forks-felickz/CodeQL-Community-Packs --base staging/cs-07 --custom-agent query-contributor -F <work>\cloud-brief.md
 ```
+
+`gh agent-task` needs gh's own OAuth login, so the script drops an inherited
+`GH_TOKEN` or `GITHUB_TOKEN` for that call only. If task creation fails after the
+push, the error says the branch is already on the fork and prints the exact
+command to create the task by hand; do not rerun staging.
 
 The CLI has no model or effort flag. Use the fork's `query-contributor` profile
 with its configured ql-mcp, not a guessed CLI option. The rendered
@@ -206,21 +212,54 @@ retarget never authorizes deleting the branch.
 
 The fork auto-requests Copilot review on new pushes and drafts, with effort Max.
 The gate passes when **the latest completed Copilot review is on the current
-head SHA, that review added zero new inline comments, its body says it generated
-no comments with no suppressed or out-of-diff findings, and every Copilot thread
-has a reply and is resolved**. A finding fixed by a push is followed by that new
-head's automatic review. There is no two-clean-rounds-on-one-SHA requirement.
-Reply once to addressed findings and resolve them. The body check fails closed:
-an unrecognized summary blocks until a human reads it.
+head SHA, was submitted after the PR was retargeted to `main`, added zero new
+inline comments, its summary reports no findings, and every Copilot thread has
+a reply and is resolved**. A review from before the retarget saw only the agent
+diff against staging, so it never passes even on the same head. Clean summaries
+are the legacy "generated no comments" text without suppressed or out-of-diff
+findings, or the current format with "Approval recommended", "No open issues"
+and no previously missed, deferred or not reviewed issues. "Needs a closer look"
+and "Changes recommended" fail. The "What changed in this PR" description is
+ignored. A finding fixed by a push is followed by that new head's automatic
+review. One clean round is enough. The body check fails closed: an unrecognized
+summary blocks until a human reads it.
 
-The default missing-review timeout is 30 minutes (`--wait-seconds 1800`).
-Only when no Copilot review exists for the current head after that timeout may
-the finalizer make **one** manual request. It writes a local intent marker
+Retargeting is not a push and may not trigger a review. The default
+missing-review timeout is 30 minutes (`--wait-seconds 1800`). Only when no
+Copilot review submitted after the retarget exists for the current head after
+that timeout may the finalizer make **one** manual request. It writes a local intent marker
 before the API call, so failures and uncertain receipts cannot cause duplicate
 requests on a retry. Keep `--review-state` (by default `review-requests` beside
 the spec) across runs. A pending review or an existing head review with findings
 does not authorize a manual request. After a fallback the finalizer waits for
 one more bounded timeout, then stops if the gate still does not pass.
+
+### Address review threads with the cloud agent
+
+Retarget early (`gh pr edit <n> -R <fork> --base main`, keeping staging) so
+later automatic reviews cover the full diff, then run:
+
+```powershell
+python scripts\address_reviews.py cs-07 --pr <fork-pr> --max-iterations 5
+```
+
+It polls the fork PR and **writes only PR comments and CI dispatches**. When the agent task for
+that PR is idle, the latest Copilot review is on the current head, and open
+Copilot threads or summary-only findings remain, it posts one `@copilot`
+comment asking the agent to fix or explain each finding, reply on the thread,
+resolve it and push. It posts again only after a newer Copilot round, counts
+earlier `@copilot` comments toward the cap, and stops for a human at the cap or
+timeout. It exits successfully when the review gate passes. Run
+`finalize_unit.py` afterwards.
+
+Fork CI (`ci.yml`, "Build CodeQL Packs") runs on pull requests to `main` only,
+so an agent PR based on `staging/cs-NN` never compiles or tests. Whenever the
+agent is idle, the loop dispatches `gh workflow run ci.yml -R <fork> --ref
+<agent head branch>` once per head commit. `finalize_unit.py` reuses or makes
+that dispatch for the reviewed head and **requires the run to succeed** before
+local gates (`--ci-seconds`, default 90 minutes); a failed run blocks. Adding
+`staging/**` to the fork's `ci.yml` branch filter would remove the dispatch
+step, but changes to fork `main` need the owner's approval.
 
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,

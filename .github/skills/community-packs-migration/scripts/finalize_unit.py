@@ -14,11 +14,13 @@ import json
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import community_packs_migrate as cpm
 import stage_unit as stage
 
+CI_WORKFLOW = "ci.yml"
 COPILOT_LOGINS = {"copilot-pull-request-reviewer", "copilot-pull-request-reviewer[bot]"}
 REVIEW_QUERY = """
 query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
@@ -46,6 +48,12 @@ def is_copilot(login: str | None) -> bool:
 
 CLEAN_BODY = re.compile(r"generated no (?:new )?comments", re.I)
 BODY_FINDINGS = re.compile(r"low confidence|suppressed|unchanged (?:lines|code)|outside (?:of )?the diff", re.I)
+# Current summary format: a verdict heading, then open and "previously missed" issues.
+V2_MARKER = "<!-- ccr-overview-v2 -->"
+V2_CLEAN = re.compile(r"^#{1,6} .*Approval recommended\s*$", re.M)
+V2_FINDINGS = re.compile(r"previously missed|needs a closer look|changes recommended|human review|"
+                         r"defer|could not review|wasn't able to review|unable to review|"
+                         r"\b\d+ open issues?\b", re.I)
 
 
 def thread_settled(thread: dict) -> bool:
@@ -63,10 +71,18 @@ def thread_settled(thread: dict) -> bool:
 def body_clean(body: str | None) -> bool:
     """Fail closed: findings outside the diff appear only in the body, so require an explicit clean summary."""
     body = body or ""
+    if V2_MARKER in body:
+        # The PR description summary is not a finding; scan the verdict and issue sections only.
+        verdict = re.sub(r"<details>\s*<summary><strong>What changed in this PR</strong></summary>.*?</details>",
+                         "", body, flags=re.S)
+        return (bool(V2_CLEAN.search(verdict)) and "No open issues" in verdict
+                and not V2_FINDINGS.search(verdict) and not BODY_FINDINGS.search(verdict))
     return bool(CLEAN_BODY.search(body)) and not BODY_FINDINGS.search(body)
 
 
-def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: list[dict]) -> bool:
+def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
+                since: str | None = None) -> bool:
+    """One clean Copilot round on head; with since, the round must postdate the retarget to main."""
     if not all(thread_settled(t) for t in threads):
         return False
     rounds = sorted(
@@ -76,7 +92,17 @@ def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: l
         key=lambda r: (r.get("submitted_at") or "", r["id"]))
     if not rounds or rounds[-1].get("commit_id") != head or not body_clean(rounds[-1].get("body")):
         return False
+    # Retargeting changes the reviewed diff without changing head; older rounds saw a smaller diff.
+    if since and rounds[-1]["submitted_at"] <= since:
+        return False
     return not any(c.get("pull_request_review_id") == rounds[-1]["id"] for c in comments)
+
+
+def retarget_time(number: int) -> str | None:
+    """When the base last changed (UTC ISO). Read from GitHub, so retries keep the requirement."""
+    events = api_pages(f"repos/{stage.FORK}/issues/{number}/timeline")
+    times = [e["created_at"] for e in events if e.get("event") == "base_ref_changed" and e.get("created_at")]
+    return max(times) if times else None
 
 
 def api_pages(endpoint: str) -> list[dict]:
@@ -88,9 +114,7 @@ def read_pr(number: int) -> dict:
     return stage.gh_json("api", f"repos/{stage.FORK}/pulls/{number}")
 
 
-def read_reviews(number: int, head: str) -> bool:
-    reviews = api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
-    comments = api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
+def read_threads(number: int) -> list[dict]:
     owner, name = stage.FORK.split("/")
     threads, cursor = [], None
     while True:
@@ -104,9 +128,14 @@ def read_reviews(number: int, head: str) -> bool:
         connection = response["data"]["repository"]["pullRequest"]["reviewThreads"]
         threads += connection["nodes"]
         if not connection["pageInfo"]["hasNextPage"]:
-            break
+            return threads
         cursor = connection["pageInfo"]["endCursor"]
-    return review_gate(head, reviews, threads, comments)
+
+
+def read_reviews(number: int, head: str, since: str | None = None) -> bool:
+    reviews = api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
+    comments = api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
+    return review_gate(head, reviews, read_threads(number), comments, since)
 
 
 def validate_pr(pr: dict, unit: str) -> None:
@@ -147,7 +176,8 @@ def request_review_once(number: int, head: str, state: Path) -> bool:
     return True
 
 
-def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path) -> dict:
+def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path,
+                 since: str | None = None) -> dict:
     deadline = time.monotonic() + seconds
     requested = False
     while True:
@@ -155,22 +185,57 @@ def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path) -
         validate_pr(pr, unit)
         if pr["base"]["ref"] != "main":
             raise ValueError("fork PR base changed during review")
-        if read_reviews(number, pr["head"]["sha"]):
+        if read_reviews(number, pr["head"]["sha"], since):
             latest = read_pr(number)
             if latest["head"]["sha"] == pr["head"]["sha"]:
                 return latest
         if time.monotonic() >= deadline:
             reviews = api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
             exists = any(is_copilot((r.get("user") or {}).get("login")) and r.get("commit_id") == pr["head"]["sha"]
+                         and (not since or (r.get("submitted_at") or "") > since)
                          for r in reviews)
             if not requested and not exists and request_review_once(number, pr["head"]["sha"], state):
                 requested = True
                 deadline = time.monotonic() + seconds
                 continue
-            raise ValueError("review gate pending: latest completed Copilot review must be on the current head "
-                             "with zero new inline comments, a body that reports no comments, and every "
+            raise ValueError("review gate pending: latest completed Copilot review must be on the current head, "
+                             "submitted after the retarget to main, "
+                             "with zero new inline comments, a clean summary, and every "
                              "Copilot thread replied to and resolved; "
                              "at most one manual request is recorded in the local review state")
+        time.sleep(min(poll, max(0, deadline - time.monotonic())))
+
+
+def ci_runs(branch: str, sha: str) -> list[dict]:
+    """Dispatched fork CI runs for this exact commit, newest first."""
+    query = urllib.parse.urlencode({"branch": branch, "event": "workflow_dispatch",
+                                    "head_sha": sha, "per_page": 20})
+    runs = stage.gh_json("api", f"repos/{stage.FORK}/actions/workflows/{CI_WORKFLOW}/runs?{query}")
+    return sorted([r for r in runs.get("workflow_runs", []) if r.get("head_sha") == sha],
+                  key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
+
+
+def dispatch_ci(branch: str, sha: str) -> bool:
+    """Fork CI runs on PRs to main only, so agent PRs on staging need a dispatch per head.
+    Idempotent per commit: dispatches only when no run exists for sha."""
+    if ci_runs(branch, sha):
+        return False
+    stage.command("gh", "workflow", "run", CI_WORKFLOW, "-R", stage.FORK, "--ref", branch)
+    return True
+
+
+def ci_gate(branch: str, sha: str, seconds: int, poll: int) -> str:
+    """Require a successful dispatched CI run on the reviewed head; returns its URL."""
+    dispatch_ci(branch, sha)
+    deadline = time.monotonic() + seconds
+    while True:
+        runs = ci_runs(branch, sha)
+        if runs and runs[0].get("status") == "completed":
+            if runs[0].get("conclusion") == "success":
+                return runs[0]["html_url"]
+            raise ValueError(f"fork CI {runs[0].get('conclusion')} on the reviewed head: {runs[0]['html_url']}")
+        if time.monotonic() >= deadline:
+            raise ValueError("fork CI did not finish on the reviewed head before the timeout; rerun to keep waiting")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
 
 
@@ -221,8 +286,10 @@ def finalize(args: argparse.Namespace) -> dict:
     if state.resolve().is_relative_to(args.ccp.resolve()):
         raise ValueError("--review-state must be outside the checkout")
     pr = retarget(args.pr, args.unit, args.delete_staging)
-    pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state)
+    since = retarget_time(args.pr)
+    pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
+    ci = ci_gate(pr["head"]["ref"], head, args.ci_seconds, args.poll_seconds)
     stage.git(args.ccp, "fetch", "origin", "main", f"refs/pull/{args.pr}/head")
     stage.git(args.ccp, "fetch", f"https://github.com/{stage.UPSTREAM}.git", "main")
     upstream = stage.git(args.ccp, "rev-parse", "FETCH_HEAD")
@@ -249,7 +316,7 @@ def finalize(args: argparse.Namespace) -> dict:
     stage.scan_tree(args.ccp, base)
     current = ensure_snapshot(args.pr, head, base)
     stage.deny_text(current["title"] + "\n" + (current.get("body") or ""))
-    result = {"fork_pr": pr["html_url"], "head": head, "local_gates": "passed",
+    result = {"fork_pr": pr["html_url"], "head": head, "fork_ci": ci, "local_gates": "passed",
               "measure": "passed" if args.measure_db else "not requested", "upstream_pr": None}
     if not args.confirm_upstream:
         return result
@@ -275,7 +342,7 @@ def finalize(args: argparse.Namespace) -> dict:
     # Recheck reviews and text immediately before the first publication.
     current = ensure_snapshot(args.pr, head, base)
     stage.deny_text(current["title"] + "\n" + (current.get("body") or ""))
-    if not read_reviews(args.pr, head):
+    if not read_reviews(args.pr, head, since):
         raise ValueError("review gate changed before publication")
     branch = f"contribute/{args.unit}-{head[:12]}"
     stage.git(args.ccp, "push", "origin", f"{squash}:refs/heads/{branch}")
@@ -299,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--codeql", type=Path, required=True)
     parser.add_argument("--wait-seconds", type=int, default=1800, help="review timeout, default 30 minutes")
     parser.add_argument("--poll-seconds", type=int, default=60)
+    parser.add_argument("--ci-seconds", type=int, default=5400, help="fork CI timeout, default 90 minutes")
     parser.add_argument("--review-state", type=Path, help="local one-request markers, default beside --spec; retain across retries")
     parser.add_argument("--delete-staging", action="store_true", help="delete only after confirmed retarget")
     parser.add_argument("--measure-db", type=Path)
