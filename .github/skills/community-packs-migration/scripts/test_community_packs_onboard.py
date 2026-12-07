@@ -251,6 +251,17 @@ class InsertPackLine(unittest.TestCase):
         with self.assertRaises(ValueError):
             onboard.insert_pack_line("name: x\n", "config-queries-pack", "rust", RUST_QUERIES)
 
+    def test_peers_with_a_trailing_comment_or_quotes_are_still_peers(self):
+        text = DEFAULT.replace("codeql-ruby-queries\n", "codeql-ruby-queries  # since 0.2\n").replace(
+            "- githubsecuritylab/codeql-go-queries", "- 'githubsecuritylab/codeql-go-queries'")
+        out = onboard.insert_pack_line(text, "config-queries-pack", "rust", RUST_QUERIES)
+        self.assertIn(f"codeql-ruby-queries  # since 0.2\n  # Rust\n  - {RUST_QUERIES}\n\n  # Data extensions", out)
+        out = onboard.insert_pack_line(text, "config-queries-pack", "java", "githubsecuritylab/codeql-java-queries")
+        self.assertIn("codeql-go-queries'\n  # Java\n  - githubsecuritylab/codeql-java-queries\n  # Ruby\n", out)
+        off = AUDIT.replace("ruby-audit.qls\n", "ruby-audit.qls  # not yet\n")
+        out = onboard.insert_pack_line(off, "audit-config", "ruby", "githubsecuritylab/codeql-ruby-queries:suites/ruby-audit.qls")
+        self.assertIn("  # Ruby\n  - githubsecuritylab/codeql-ruby-queries:suites/ruby-audit.qls\n", out)
+
 
 class Onboard(unittest.TestCase):
     """The state of the Rust pack before the audit suite and the configs were added, end to end."""
@@ -304,6 +315,12 @@ class Onboard(unittest.TestCase):
         write(self.ccp / "rust/src/suites/rust-audit.qls", "- description: mine\n")
         onboard.onboard(self.ccp, ["rust"], apply=True)
         self.assertEqual((self.ccp / "rust/src/suites/rust-audit.qls").read_text(), "- description: mine\n")
+
+    def test_apply_with_a_missing_config_says_which_file_instead_of_crashing(self):
+        (self.ccp / "configs/synthetics.yml").unlink()
+        with self.assertRaises(SystemExit) as caught:
+            onboard.onboard(self.ccp, ["rust"], apply=True)
+        self.assertIn("configs/synthetics.yml is missing", str(caught.exception))
 
 
 class Published(unittest.TestCase):

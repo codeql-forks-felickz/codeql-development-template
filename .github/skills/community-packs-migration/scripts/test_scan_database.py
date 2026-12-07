@@ -118,6 +118,33 @@ class Download(unittest.TestCase):
             sd.extract(bad, self.out)
         self.assertFalse((self.root / "escape.txt").exists())
 
+    def test_windows_drive_root_and_share_entries_are_refused_on_every_platform(self):
+        for name in ["C:escape.txt", "C:\\escape.txt", "C:/escape.txt", "\\\\server\\share\\escape.txt",
+                     "\\escape.txt", "rust\\..\\..\\escape.txt", "rust/C:escape.txt"]:
+            with self.subTest(name=name):
+                with self.assertRaises(SystemExit):
+                    sd.member_parts(name)
+        self.assertEqual(sd.member_parts("rust\\src/a.rs"), ("rust", "src", "a.rs"))
+
+    def test_a_relative_database_is_resolved_before_the_cli_runs_elsewhere(self):
+        db = self.root / "db" / "rust"
+        db.mkdir(parents=True)
+        (db / "codeql-database.yml").write_text(YML, encoding="utf-8")
+        seen = []
+
+        def run_codeql(codeql, cwd, *args, **kwargs):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, 0, '"col0","col1","col2","col3"\n', "")
+
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.object(sd.migrate, "run_codeql", run_codeql):
+                sd.run_calls(Path("db") / "rust", Path("codeql"), "%")
+        finally:
+            os.chdir(cwd)
+        self.assertIn(f"--database={db.resolve()}", seen[0])
+
     @unittest.skipUnless(sys.platform == "win32", "paths over 260 characters are only a limit on Windows")
     def test_a_path_over_260_characters_is_unpacked(self):
         deep = "/".join(["a-long-directory-name-inside-a-database"] * 8) + "/file.trap"

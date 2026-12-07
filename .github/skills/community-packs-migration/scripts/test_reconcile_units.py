@@ -92,6 +92,12 @@ class Validate(unittest.TestCase):
         self.assertEqual(ru.validate(self.inv, self.decisions(units)),
                          ["xss: path csharp/src/security/CWE-080/Xss.ql should be csharp/src/security/CWE-079/Xss.ql"])
 
+    def test_a_new_query_without_a_cwe_is_a_problem_not_a_crash(self):
+        units = self.good()
+        del units[1]["cwe"]
+        self.assertEqual(ru.validate(self.inv, self.decisions(units)),
+                         ["xss: cwe None should be the CWE number of a new query"])
+
     def test_two_units_may_not_touch_the_same_file(self):
         units = self.good()
         units[0]["extra_files"] = ["csharp/ext/manual/System.Web.xss.model.yml"]

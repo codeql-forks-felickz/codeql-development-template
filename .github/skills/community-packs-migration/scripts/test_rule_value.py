@@ -1,8 +1,10 @@
 """Offline tests for rule_value.py. Run: python -m unittest test_rule_value"""
 
+import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -49,6 +51,22 @@ class Summary(unittest.TestCase):
         table = rv.by_language(alerts, meta)
         self.assertEqual(dict(table["python"]), {"low": 1, "high": 1, "community-packs": 1})
         self.assertEqual(rv.language_of({"category": None}), "unknown")
+
+
+class PropertyRepos(unittest.TestCase):
+    def test_the_property_is_matched_in_python_so_quotes_cannot_change_the_filter(self):
+        rows = [{"repository_name": "a", "properties": [{"property_name": 'Team"x', "value": 'say "hi"'}]},
+                {"repository_name": "b", "properties": [{"property_name": 'Team"x', "value": "other"}]},
+                {"repository_name": "c", "properties": [{"property_name": 'Team"x', "value": ['say "hi"', "z"]}]}]
+        calls = []
+
+        def fake_gh(*args, **kwargs):
+            calls.append(args)
+            return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+        with mock.patch.object(rv, "gh", fake_gh):
+            self.assertEqual(rv.property_repos("org", 'Team"x=say "hi"'), {"a", "c"})
+        self.assertEqual(calls[0][-1], ".[] | @json")
 
 
 if __name__ == "__main__":

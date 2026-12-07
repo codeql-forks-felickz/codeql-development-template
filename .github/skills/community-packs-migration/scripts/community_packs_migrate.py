@@ -1229,11 +1229,13 @@ def run_checks(spec: dict, ccp: Path, codeql: Path, deny: list[str], learn: bool
     if probe:
         rows = config_rows(codeql, ccp, language, probe)
         step("no user level CodeQL config applies", not rows, f"threat model rows: {rows}")
+    compiled = True
     if ql_files:
         # CI compiles every .ql under the language directory strictly, tests included
         proc = run_codeql(codeql, ccp, "query", "compile", "--additional-packs", language, thread_arg, "--check-only",
                           "--warnings=error", *[f for f in ql_files if f.endswith(".ql")])
-        step("compile --warnings=error (queries and test queries)", proc.returncode == 0, proc.stdout + proc.stderr)
+        compiled = proc.returncode == 0
+        step("compile --warnings=error (queries and test queries)", compiled, proc.stdout + proc.stderr)
     if spec["queries"]:
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_codeql(codeql, ccp, "generate", "query-help", "--format=markdown", f"--output={tmp}",
@@ -1244,6 +1246,9 @@ def run_checks(spec: dict, ccp: Path, codeql: Path, deny: list[str], learn: bool
     test_dirs = [t["target"] for t in spec["tests"] if (ccp / t["target"]).is_dir()]
     if not run_tests:
         step("codeql test run", True, "skipped on request (--skip-tests): CI runs the tests, so the packet says they were not run locally")
+    elif test_dirs and learn and not compiled:
+        step("codeql test run --learn", False,
+             "not run: the strict compile failed, and --learn would write .expected files from queries that CI rejects")
     elif test_dirs:
         extra = ["--learn"] if learn else []
         proc = run_codeql(codeql, ccp, "test", "run", "--additional-packs", language, thread_arg, *extra, *test_dirs)
@@ -1341,6 +1346,7 @@ def classify_cost(item: dict, budget: float) -> tuple[str, list[str]]:
     high: list[str] = []
     if not item.get("completed"):
         high.append(item.get("timed_out") or "the evaluation did not finish")
+    high.extend(item.get("errors") or [])
     if item.get("blowups"):
         high.append(f"{len(item['blowups'])} cartesian product(s) in the query's own predicates")
     own_ms = item.get("own_ms", 0)
@@ -1360,9 +1366,10 @@ def classify_cost(item: dict, budget: float) -> tuple[str, list[str]]:
 
 
 def decode_rows(codeql: Path, cwd: Path, bqrs: Path) -> list[dict]:
+    """The #select rows of ``bqrs``. Raises RuntimeError when they cannot be decoded, so that is not read as no rows."""
     proc = run_codeql(codeql, cwd, "bqrs", "decode", "--format=json", "--entities=all", str(bqrs))
     if proc.returncode:
-        return []
+        raise RuntimeError(f"bqrs decode failed: {proc.stderr.strip()[-400:]}")
     rows = []
     for tuple_ in json.loads(proc.stdout).get("#select", {}).get("tuples", []):
         url = next((c["url"] for c in tuple_ if isinstance(c, dict) and c.get("url")), None)
@@ -1421,10 +1428,18 @@ def measure(spec: dict, ccp: Path, codeql: Path, db: Path, out: Path, timeout: i
             gen = run_codeql(codeql, ccp, "generate", "log-summary", "--format=text", str(log), str(summary))
             if gen.returncode == 0:
                 item.update(parse_log_summary(summary.read_text(encoding="utf-8", errors="replace"), stem, blowup_tuples))
-            rows = decode_rows(codeql, ccp, bqrs)
-            (target / "rows.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
-            item["rows"] = len(rows)
-        item["ok"] = proc.returncode == 0 and item.get("own_ms", 0) <= budget * 1000 and not item.get("blowups")
+            else:
+                # without the summary the own cost is unknown, and an unknown cost must not pass the budget
+                item["errors"] = [f"log summary failed: {gen.stderr.strip()[-400:]}"]
+            try:
+                rows = decode_rows(codeql, ccp, bqrs)
+            except RuntimeError as error:
+                item.setdefault("errors", []).append(str(error))
+            else:
+                (target / "rows.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+                item["rows"] = len(rows)
+        item["ok"] = proc.returncode == 0 and not item.get("errors") and item.get("own_ms", 0) <= budget * 1000 \
+            and not item.get("blowups")
         item["cost_class"], item["cost_notes"] = classify_cost(item, budget)
         results.append(item)
     worst = max((r["cost_class"] for r in results), key=COST_ORDER.get)

@@ -48,7 +48,7 @@ COUNT_ROW = re.compile(r"^(\|\s*\[[^\]]+\]\([^)\s]*#issuecomment-(\d+)\)\s*\|.*\
 def gh(*args: str, payload: dict | None = None) -> str:
     cmd = ["gh", *args] + (["--input", "-"] if payload is not None else [])
     proc = subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None,
-                          capture_output=True, text=True, encoding="utf-8")
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode:
         raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()[:300]}")
     return proc.stdout

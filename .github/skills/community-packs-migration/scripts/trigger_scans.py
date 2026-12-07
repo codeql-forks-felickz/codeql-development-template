@@ -81,8 +81,9 @@ def plan_repository(org: str, repo: str, language: str | None) -> dict:
         else:
             head = gh_json(f"repos/{org}/{repo}/git/ref/heads/{info['default_branch']}")["object"]["sha"]
             item.update({"head": head, "tree": gh_json(f"repos/{org}/{repo}/git/commits/{head}")["tree"]["sha"]})
-    except RuntimeError as exc:
-        item["skip"] = str(exc)
+    except (RuntimeError, ValueError, KeyError) as exc:
+        # one unreadable repository (an error, or JSON that is not what the API documents) skips only that repository
+        item["skip"] = str(exc) if isinstance(exc, RuntimeError) else f"unexpected API answer: {exc!r}"
     return item
 
 

@@ -291,7 +291,9 @@ def validate(inventory: dict, decisions: dict) -> list[str]:
             problems.append(f"{unit['unit']}: id {unit['id']} does not follow githubsecuritylab/[audit/]<lang>/<kebab-name>")
         elif ("/audit/" in unit["id"]) != (unit["group"] == "audit"):
             problems.append(f"{unit['unit']}: group {unit['group']} does not match id {unit['id']}")
-        elif not unit.get("patch_existing") and unit["path"] != expected_path(unit):
+        elif not str(unit.get("cwe") or "").isdigit():
+            problems.append(f"{unit['unit']}: cwe {unit.get('cwe')!r} should be the CWE number of a new query")
+        elif unit["path"] != expected_path(unit):
             problems.append(f"{unit['unit']}: path {unit['path']} should be {expected_path(unit)}")
         if unit["precision"] not in cpm.PRECISIONS:
             problems.append(f"{unit['unit']}: precision {unit['precision']}")

@@ -207,8 +207,8 @@ def insert_pack_line(text: str, kind: str, language: str, entry: str) -> str:
     end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i][0].isspace() and not lines[i].startswith("#")),
                len(lines))
     pattern = KIND_PATTERNS[kind]
-    live = re.compile(rf"^(?P<indent>\s*)-\s+{pattern}\s*$")
-    off = re.compile(rf"^(?P<indent>\s*)#\s*-\s+{pattern}\s*$")
+    live = re.compile(rf"""^(?P<indent>\s*)-\s+["']?{pattern}["']?\s*(?:#.*)?$""")
+    off = re.compile(rf"""^(?P<indent>\s*)#\s*-\s+["']?{pattern}["']?\s*(?:#.*)?$""")
     peers: list[tuple[int, str, str]] = []
     for i in range(start + 1, end):
         if match := live.match(lines[i]):
@@ -271,8 +271,14 @@ def apply_gaps(ccp: Path, gaps: list[dict], after_release: bool = False) -> list
             path.write_bytes(audit_suite_text(gap["language"]).encode("utf-8"))
             done.append(f"created {gap['file']}")
         elif gap["kind"] in KIND_PATTERNS:
-            text = path.read_bytes().decode("utf-8") if path.is_file() else ""
-            new = insert_pack_line(text, gap["kind"], gap["language"], gap["entry"])
+            if not path.is_file():
+                raise SystemExit(f"{gap['file']} is missing: --apply only edits existing configs; "
+                                 "check that --ccp is a Community Packs checkout")
+            text = path.read_bytes().decode("utf-8")
+            try:
+                new = insert_pack_line(text, gap["kind"], gap["language"], gap["entry"])
+            except ValueError as error:
+                raise SystemExit(f"{gap['file']}: {error}; add the line {gap['entry']!r} by hand") from error
             if new != text:
                 path.write_bytes(new.encode("utf-8"))
                 done.append(f"{gap['file']}: added {gap['entry']}")

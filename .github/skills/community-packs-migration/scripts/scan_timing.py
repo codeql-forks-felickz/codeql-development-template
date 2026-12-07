@@ -510,7 +510,7 @@ def run_packs(args: argparse.Namespace) -> int:
 def is_ours(query: dict, ours: list[str]) -> bool:
     """A query matches a rule id, a pack relative path, a file name without the extension, or the end of the path."""
     path = query["path"]
-    return any(token in (query.get("rule"), path, path.rsplit("/", 1)[-1]) or path.endswith("/" + token) for token in ours)
+    return any(wanted in (query.get("rule"), path, path.rsplit("/", 1)[-1]) or path.endswith("/" + wanted) for wanted in ours)
 
 
 # ----------------------------------------------------------------------- compare

@@ -77,15 +77,20 @@ def _rm_readonly(func, path, _exc) -> None:
 
 
 def clone(repo: str, ref: str | None, dest: Path, env: dict) -> str | None:
-    """Shallow clone ``repo`` at ``ref`` into ``dest``. Returns the commit, or None when it failed."""
-    if (dest / ".ccp-commit").exists():
+    """Shallow clone ``repo`` at ``ref`` into ``dest``. Returns the commit, or None when it failed.
+
+    A checkout from an earlier run is reused only when it was made for the same ``ref``.
+    """
+    wanted = ref or "HEAD"
+    if (dest / ".ccp-commit").exists() and (dest / ".ccp-ref").exists() \
+            and (dest / ".ccp-ref").read_text().strip() == wanted:
         return (dest / ".ccp-commit").read_text().strip()
     if dest.exists():
         shutil.rmtree(dest, onerror=_rm_readonly)
     dest.mkdir(parents=True)
     url = f"https://github.com/{repo}.git"
     steps = [["git", "init", "-q"], ["git", "remote", "add", "origin", url],
-             ["git", "fetch", "-q", "--depth", "1", "origin", ref or "HEAD"], ["git", "checkout", "-q", "FETCH_HEAD"]]
+             ["git", "fetch", "-q", "--depth", "1", "origin", wanted], ["git", "checkout", "-q", "FETCH_HEAD"]]
     for step in steps:
         try:
             proc = run(step, cwd=dest, timeout=300, env=env)
@@ -97,6 +102,7 @@ def clone(repo: str, ref: str | None, dest: Path, env: dict) -> str | None:
     sha = run(["git", "rev-parse", "HEAD"], cwd=dest).stdout.strip()
     shutil.rmtree(dest / ".git", onerror=_rm_readonly)
     (dest / ".ccp-commit").write_text(sha)
+    (dest / ".ccp-ref").write_text(wanted)
     return sha
 
 
@@ -164,7 +170,23 @@ def build(args: argparse.Namespace, picked: list[tuple[str, str | None, dict]]) 
     env = git_env(out)
     started = time.monotonic()
     repos, skipped = [], []
+    # one checkout per repository: a second revision of it cannot share the directory, and checkouts left by an
+    # earlier selection are removed, because the database covers everything below src
+    chosen: dict[str, str | None] = {}
+    unique = []
     for repo, ref, meta in picked:
+        directory = repo.replace("/", "__")
+        if directory in chosen:
+            if chosen[directory] != ref:
+                skipped.append({"repo": repo, "ref": ref,
+                                "reason": f"conflicts with {repo}@{chosen[directory] or 'HEAD'} in the same corpus"})
+            continue
+        chosen[directory] = ref
+        unique.append((repo, ref, meta))
+    for leftover in sorted(p for p in src.iterdir() if p.is_dir() and p.name not in chosen):
+        shutil.rmtree(leftover, onerror=_rm_readonly)
+        print(f"removed {leftover.name}, which this selection does not name", flush=True)
+    for repo, ref, meta in unique:
         directory = repo.replace("/", "__")
         sha = clone(repo, ref, src / directory, env)
         if sha is None:

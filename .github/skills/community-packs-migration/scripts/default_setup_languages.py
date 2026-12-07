@@ -6,14 +6,15 @@ configured, so repositories configured before a language was supported never ana
 
     default_setup_languages.py plan   [--org ORG] [--language actions] --out plan.json
     default_setup_languages.py apply  --plan plan.json [--property Synthetic=true] [--only REPO ...] [--apply]
-    default_setup_languages.py revert --plan plan.json [--only REPO ...] [--apply]
+    default_setup_languages.py revert --plan plan.json [--property Synthetic=true] [--only REPO ...] [--apply]
     default_setup_languages.py disable-workflows --only REPO ... [--apply]
     default_setup_languages.py remove-language --language python --only REPO ... [--apply]
 
 ``plan`` only reads. It lists every repository of the organization with its default setup and whether it has
 files of the language, and writes the plan. ``apply`` sends ``PATCH /repos/{owner}/{repo}/code-scanning/default-setup``
 for the repositories whose plan says ``enable``, keeps the languages they had, and records what it did in the plan
-file. ``revert`` puts the earlier languages back. ``apply`` and ``revert`` write nothing to GitHub unless you add
+file. Before each write it reads the setup again and refuses a repository whose languages or settings changed since
+the plan (plan again). ``revert`` puts the earlier languages back. ``apply`` and ``revert`` write nothing to GitHub unless you add
 ``--apply``. A repository that is archived, has no default setup, already has the language or has no files of it
 is skipped. The calls need administration rights on the repositories and the gh CLI, signed in.
 
@@ -48,7 +49,7 @@ def gh(*args: str, payload: dict | None = None, retries: int = 3) -> str:
     cmd = ["gh", *args] + (["--input", "-"] if payload is not None else [])
     for attempt in range(retries):
         proc = subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None,
-                              capture_output=True, text=True, encoding="utf-8")
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode == 0:
             return proc.stdout
         message = (proc.stderr or proc.stdout).strip()
@@ -214,7 +215,9 @@ def selected(plan: dict, args: argparse.Namespace, key: str) -> list[dict]:
         short = row["repository"].split("/", 1)[1].lower()
         if only and short not in only and row["repository"].lower() not in only:
             continue
-        if key == "apply" and (row["action"] != "enable" or not matches(row, args.property)):
+        if not matches(row, args.property):
+            continue
+        if key == "apply" and row["action"] != "enable":
             continue
         if key == "revert" and not (row.get("result") or {}).get("applied"):
             continue
@@ -232,6 +235,63 @@ def languages_now(row: dict) -> list[str]:
     return canonical(setup.get("languages") or [])
 
 
+def stale(row: dict, current: dict | None) -> str | None:
+    """Why the plan no longer describes the repository's default setup, or None when it still does.
+
+    A PATCH replaces the languages and settings, so writing a stale plan would undo what changed since.
+    """
+    if not current or current.get("state") != "configured":
+        return "default setup is no longer configured"
+    now, then = canonical(current.get("languages") or []), canonical(row["raw_languages"])
+    if sorted(now) != sorted(then):
+        return f"languages changed since the plan: {then} -> {now}"
+    for key in ("query_suite", "threat_model", "runner_type", "runner_label"):
+        if (current.get(key) or None) != (row.get(key) or None):
+            return f"{key} changed since the plan: {row.get(key)} -> {current.get(key)}"
+    return None
+
+
+def apply_one(row: dict, language: str, body: dict) -> bool:
+    """PATCH one repository after checking that its plan is current. False when it failed or was refused.
+
+    The result keeps that the write was accepted (``applied``) apart from whether a later GET confirmed it, so
+    that a failed confirmation, or a rerun, never hides a write from ``revert``.
+    """
+    previous = row.get("result") or {}
+    try:
+        current = gh_json(f"repos/{row['repository']}/code-scanning/default-setup")
+    except RuntimeError as exc:
+        row["result"] = {**previous, "applied": bool(previous.get("applied")), "error": f"could not read the setup: {exc}"}
+        print(f"  {row['repository']}: FAILED could not read the current setup: {exc}")
+        return False
+    if language in canonical((current or {}).get("languages") or []):
+        if previous.get("applied"):
+            row["result"] = {**previous, "confirmed": True, "languages_after": canonical(current.get("languages") or [])}
+        print(f"  {row['repository']}: already analyzes {language}, nothing sent")
+        return True
+    reason = stale(row, current)
+    if reason:
+        row["result"] = {**previous, "applied": bool(previous.get("applied")), "error": f"stale plan: {reason}"}
+        print(f"  {row['repository']}: FAILED stale plan, {reason}; plan again")
+        return False
+    try:
+        response = patch(row, body)
+    except RuntimeError as exc:
+        row["result"] = {**previous, "applied": bool(previous.get("applied")), "error": str(exc)}
+        print(f"  {row['repository']}: FAILED {exc}")
+        return False
+    row["result"] = {"applied": True, "run_url": response.get("run_url"), "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    try:
+        after = languages_now(row)
+    except RuntimeError as exc:
+        row["result"].update(confirmed=None, confirm_error=str(exc))
+        print(f"  {row['repository']}: sent, could not confirm: {exc}")
+        return True
+    row["result"].update(languages_after=after, confirmed=language in after)
+    print(f"  {row['repository']}: {'ok' if language in after else 'sent, language not listed yet'} {response.get('run_url') or ''}")
+    return True
+
+
 def run_apply(args: argparse.Namespace) -> int:
     with open(args.plan, encoding="utf-8") as handle:
         plan = json.load(handle)
@@ -245,16 +305,8 @@ def run_apply(args: argparse.Namespace) -> int:
         if not args.apply:
             print(f"  would PATCH {row['repository']}: {json.dumps(body)}")
             continue
-        try:
-            response = patch(row, body)
-            after = languages_now(row)
-            row["result"] = {"applied": True, "run_url": response.get("run_url"), "languages_after": after,
-                             "confirmed": language in after, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-            print(f"  {row['repository']}: {'ok' if language in after else 'sent, language not listed yet'} {response.get('run_url') or ''}")
-        except RuntimeError as exc:
+        if not apply_one(row, language, body):
             failures += 1
-            row["result"] = {"applied": False, "error": str(exc)}
-            print(f"  {row['repository']}: FAILED {exc}")
         time.sleep(args.pause)
         with open(args.plan, "w", encoding="utf-8") as handle:
             json.dump(plan, handle, indent=1)
@@ -266,6 +318,7 @@ def run_revert(args: argparse.Namespace) -> int:
         plan = json.load(handle)
     rows = selected(plan, args, "revert")
     print(f"{len(rows)} repositor{'y' if len(rows) == 1 else 'ies'} to put back" + ("" if args.apply else " (dry run, add --apply to write)"))
+    failures = 0
     for row in rows:
         body = payload(row, canonical(row["raw_languages"]))
         if not args.apply:
@@ -276,12 +329,13 @@ def run_revert(args: argparse.Namespace) -> int:
             row["result"] = {"applied": False, "reverted": True}
             print(f"  {row['repository']}: reverted")
         except RuntimeError as exc:
+            failures += 1
             print(f"  {row['repository']}: FAILED {exc}")
         time.sleep(args.pause)
     if args.apply:
         with open(args.plan, "w", encoding="utf-8") as handle:
             json.dump(plan, handle, indent=1)
-    return 0
+    return 1 if failures else 0
 
 
 def repos_from(args: argparse.Namespace) -> list[str]:

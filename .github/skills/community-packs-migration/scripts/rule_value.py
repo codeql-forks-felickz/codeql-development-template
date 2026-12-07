@@ -31,7 +31,7 @@ def gh(*args: str, capture_to: str | None = None) -> str:
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip()[:300])
         return ""
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip()[:300])
     return proc.stdout
@@ -95,10 +95,20 @@ def new_alerts(org: str, since: str, repos: set[str] | None) -> list[dict]:
 
 
 def property_repos(org: str, prop: str) -> set[str]:
+    """The repositories whose custom property NAME has VALUE (one of the values, for a multi-select property)."""
     name, _, value = prop.partition("=")
-    out = gh("api", "--paginate", f"orgs/{org}/properties/values?per_page=100", "--jq",
-             f'.[] | select(.properties[] | select(.property_name=="{name}" and .value=="{value}")) | .repository_name')
-    return {line.strip() for line in out.splitlines() if line.strip()}
+    # the filter happens here and not in jq, so that a name or value with quotes cannot change the expression
+    out = gh("api", "--paginate", f"orgs/{org}/properties/values?per_page=100", "--jq", ".[] | @json")
+    found = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        for item in row.get("properties") or []:
+            current = item.get("value")
+            if item.get("property_name") == name and (current == value or (isinstance(current, list) and value in current)):
+                found.add(row["repository_name"])
+    return found
 
 
 def latest_analyses(org: str, repo: str, since: str) -> dict[str, dict]:
@@ -117,7 +127,8 @@ def collect_rule_meta(org: str, alerts: list[dict], since: str, cache_dir: str) 
     meta: dict[str, dict] = {}
     cache_file = os.path.join(cache_dir, "rule-meta.json")
     if os.path.exists(cache_file):
-        meta = json.load(open(cache_file, encoding="utf-8"))
+        with open(cache_file, encoding="utf-8") as handle:
+            meta = json.load(handle)
     where: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
     for alert in alerts:
         where[alert["rule"]].add((alert["repo"], alert["category"]))
@@ -136,7 +147,8 @@ def collect_rule_meta(org: str, alerts: list[dict], since: str, cache_dir: str) 
             path = os.path.join(cache_dir, f"{repo}-{analysis_id}.sarif")
             try:
                 gh("api", f"repos/{org}/{repo}/code-scanning/analyses/{analysis_id}", "-H", "Accept: application/sarif+json", capture_to=path)
-                meta.update(rule_meta_from_sarif(json.load(open(path, encoding="utf-8"))))
+                with open(path, encoding="utf-8") as handle:
+                    meta.update(rule_meta_from_sarif(json.load(handle)))
             except (RuntimeError, ValueError) as exc:
                 print(f"  could not read the SARIF of analysis {analysis_id} in {repo}: {exc}", file=sys.stderr)
             finally:
@@ -144,7 +156,8 @@ def collect_rule_meta(org: str, alerts: list[dict], since: str, cache_dir: str) 
                     os.remove(path)
             if rule in meta:
                 break
-    json.dump(meta, open(cache_file, "w", encoding="utf-8"))
+    with open(cache_file, "w", encoding="utf-8") as handle:
+        json.dump(meta, handle)
     return meta
 
 
@@ -228,7 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     rows = summarize(alerts, meta)
     print_report(args.since, alerts, rows, meta, args.top)
     if args.out:
-        json.dump({"since": args.since, "rows": rows, "alerts": alerts}, open(args.out, "w", encoding="utf-8"), indent=1)
+        with open(args.out, "w", encoding="utf-8") as handle:
+            json.dump({"since": args.since, "rows": rows, "alerts": alerts}, handle, indent=1)
     return 0
 
 

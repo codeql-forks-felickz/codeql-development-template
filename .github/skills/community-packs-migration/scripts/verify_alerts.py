@@ -41,7 +41,7 @@ SETUP_LANGUAGE = {
 
 
 def gh(*args: str) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode:
         raise RuntimeError(f"gh {' '.join(args[:2])} failed: {proc.stderr.strip()[:300]}")
     return proc.stdout
@@ -101,22 +101,29 @@ def location(alert: dict) -> dict:
 
 
 def repository_facts(owner: str, repo: str) -> dict:
-    """Default setup languages, uploaded analysis categories and the config file property of one repository."""
+    """Default setup languages, uploaded analysis categories and the config file property of one repository.
+
+    A fact that cannot be read stays None (unknown, which ``classify`` handles) and the reason goes to stderr.
+    """
     facts: dict = {"setup_languages": None, "analyzed": None, "config_file": None}
+
+    def unknown(what: str, error: Exception) -> None:
+        print(f"  {owner}/{repo}: could not read the {what}, treating it as unknown: {error}", file=sys.stderr)
+
     try:
         facts["setup_languages"] = gh_json(f"repos/{owner}/{repo}/code-scanning/default-setup").get("languages")
-    except (RuntimeError, json.JSONDecodeError):
-        pass
+    except (RuntimeError, json.JSONDecodeError) as error:
+        unknown("default setup", error)
     try:
         analyses = gh_lines(f"repos/{owner}/{repo}/code-scanning/analyses?tool_name=CodeQL&per_page=100")
         facts["analyzed"] = {a.get("category") or "" for a in analyses}
-    except (RuntimeError, json.JSONDecodeError):
-        pass
+    except (RuntimeError, json.JSONDecodeError) as error:
+        unknown("analyses", error)
     try:
         values = gh_json(f"repos/{owner}/{repo}/properties/values")
         facts["config_file"] = next((p["value"] for p in values if p["property_name"] == CONFIG_PROPERTY), None)
-    except (RuntimeError, json.JSONDecodeError, TypeError):
-        pass
+    except (RuntimeError, json.JSONDecodeError, TypeError) as error:
+        unknown("custom properties", error)
     return facts
 
 

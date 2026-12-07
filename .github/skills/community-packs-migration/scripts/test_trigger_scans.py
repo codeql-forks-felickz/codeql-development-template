@@ -84,6 +84,20 @@ class Plan(unittest.TestCase):
         _, out, _ = run_main(FakeGh())
         self.assertEqual([line.split()[2] for line in out.splitlines() if line.startswith("would push")], ["alpha", "beta", "epsilon"])
 
+    def test_a_repository_with_an_unreadable_answer_is_skipped_and_the_others_are_planned(self):
+        fake = FakeGh()
+
+        def gh(*args, payload=None):
+            if args[1] == "repos/codeql-forks-felickz/beta/code-scanning/default-setup":
+                return "<html>not json</html>"
+            return fake(*args, payload=payload)
+
+        code, out, _ = run_main(gh, "--verbose")
+        self.assertEqual(code, 0)
+        self.assertIn("skip beta: unexpected API answer: JSONDecodeError", out)
+        self.assertIn("would push alpha", out)
+        self.assertIn("would push epsilon", out)
+
 
 class Apply(unittest.TestCase):
     def test_the_commit_keeps_the_tree_has_the_head_as_parent_and_the_branch_is_never_forced(self):

@@ -1,11 +1,13 @@
 """Offline tests for community_packs_migrate.py. Run: python -m unittest test_community_packs_migrate"""
 
+import contextlib
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -210,6 +212,68 @@ class CostClass(unittest.TestCase):
         cls, notes = migrate.classify_cost({"completed": True, "wall_s": 100.0, **summary}, self.BUDGET)
         self.assertEqual(cls, "moderate")
         self.assertIn("Thing::isSink", notes[0])
+
+
+def done(cmd=(), code=0, out="", err=""):
+    return subprocess.CompletedProcess(list(cmd), code, out, err)
+
+
+class Measure(unittest.TestCase):
+    SPEC = {"language": "rust", "queries": [{"target": "rust/src/Thing.ql"}]}
+
+    def measure(self, summary_code=0, decode_code=0):
+        def run_codeql(codeql, cwd, *args, **kwargs):
+            if args[:2] == ("generate", "log-summary"):
+                Path(args[-1]).write_text("", encoding="utf-8")
+                return done(args, summary_code, err="log summary broke")
+            if args[:2] == ("bqrs", "decode"):
+                return done(args, decode_code, '{"#select": {"tuples": []}}', "decode broke")
+            return done(args)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(migrate, "run_codeql", run_codeql), \
+                mock.patch.object(migrate, "heavy_slot", lambda *a, **k: contextlib.nullcontext(0.0)):
+            return migrate.measure(self.SPEC, Path(tmp), Path("codeql"), Path(tmp) / "db", Path(tmp) / "out",
+                                   timeout=60, budget=60, blowup_tuples=10 ** 6)
+
+    def test_a_clean_run_passes(self):
+        self.assertTrue(self.measure()["ok"])
+
+    def test_a_failed_log_summary_fails_the_measurement(self):
+        result = self.measure(summary_code=1)
+        self.assertFalse(result["ok"])
+        self.assertIn("log summary broke", result["results"][0]["errors"][0])
+        self.assertEqual(result["cost_class"], "high")
+
+    def test_rows_that_cannot_be_decoded_are_not_read_as_no_rows(self):
+        item = self.measure(decode_code=1)["results"][0]
+        self.assertFalse(item["ok"])
+        self.assertNotIn("rows", item)
+        self.assertIn("decode broke", item["errors"][0])
+
+
+class Learn(unittest.TestCase):
+    def test_learn_is_not_run_after_the_strict_compile_failed(self):
+        calls = []
+
+        def run_codeql(codeql, cwd, *args, **kwargs):
+            calls.append(args[:2])
+            return done(args, 1 if args[:2] == ("query", "compile") else 0, "2.0.0")
+
+        spec = {"language": "rust", "queries": [], "tests": [{"target": "rust/test/Thing"}], "models": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            ccp = Path(tmp)
+            (ccp / "rust" / "test" / "Thing").mkdir(parents=True)
+            with mock.patch.object(migrate, "run_codeql", run_codeql), \
+                    mock.patch.multiple(migrate, lock_changes=lambda ccp: {}, lint=lambda *a: [],
+                                        version_problems=lambda *a: [], shipped_ql=lambda *a: ["rust/src/Thing.ql"],
+                                        format_problems=lambda *a: "", changed_paths=lambda *a: [],
+                                        suite_effect=lambda *a: {}, unit_gaps=lambda *a: []):
+                report = migrate.run_checks(spec, ccp, Path("codeql"), [], learn=True)
+        self.assertNotIn(("test", "run"), calls)
+        learn = next(r for r in report["results"] if r["step"].startswith("codeql test run"))
+        self.assertFalse(learn["ok"])
+        self.assertIn("strict compile failed", learn["detail"])
 
 
 class LocalRoot(unittest.TestCase):

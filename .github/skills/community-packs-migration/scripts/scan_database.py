@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 sys.dont_write_bytecode = True
 import community_packs_migrate as migrate  # noqa: E402  (run_codeql hides the user level CLI config)
@@ -105,14 +105,28 @@ def long_path(path: Path) -> str:
     return "\\\\?\\" + resolved if sys.platform == "win32" and not resolved.startswith("\\\\?\\") else resolved
 
 
+def member_parts(name: str) -> tuple[str, ...]:
+    """The path parts of an archive entry, refusing any entry that could land outside the target directory.
+
+    Both separators count, because Windows treats a backslash as one, and a drive (``C:evil``), a root, a UNC
+    share or a ``..`` part anywhere refuses the entry on every platform.
+    """
+    parts = tuple(p for p in PurePosixPath(name.replace("\\", "/")).parts if p not in ("", "."))
+    if (name.startswith(("/", "\\")) or PureWindowsPath(name).anchor
+            or any(p == ".." or p.startswith("/") or PureWindowsPath(p).drive for p in parts)):
+        raise SystemExit(f"refusing to unpack {name!r}: it leaves the target directory")
+    return parts
+
+
 def extract(archive: Path, target: Path) -> None:
     """Unpack `archive` below `target`, keeping paths that are longer than Windows allows by default."""
     with zipfile.ZipFile(archive) as bundle:
         for member in bundle.infolist():
-            name = member.filename
-            if name.startswith("/") or ".." in Path(name).parts:
-                raise SystemExit(f"refusing to unpack {name!r}: it leaves the target directory")
-            destination = Path(long_path(target)) / name if sys.platform == "win32" else target / name
+            parts = member_parts(member.filename)
+            if not parts:
+                continue
+            base = Path(long_path(target)) if sys.platform == "win32" else target
+            destination = base.joinpath(*parts)
             if member.is_dir():
                 Path(str(destination)).mkdir(parents=True, exist_ok=True)
                 continue
@@ -141,6 +155,9 @@ def download(repo: str, language: str, out: Path) -> Path:
 
 
 def run_calls(db: Path, codeql: Path, file_pattern: str) -> list[dict]:
+    # the CLI runs in a scratch directory, so relative paths must be fixed against the caller's directory first
+    db = db.resolve()
+    codeql = codeql.resolve() if len(codeql.parts) > 1 else codeql
     info = database_info(db)
     if info.get("primaryLanguage", "rust") != "rust":
         raise SystemExit(f"only Rust databases are supported, this one is {info.get('primaryLanguage')}")

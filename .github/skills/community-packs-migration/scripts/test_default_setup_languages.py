@@ -1,8 +1,13 @@
 """Offline tests for default_setup_languages.py: what is sent to the API, and which repositories are touched."""
 
+import contextlib
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import default_setup_languages as dsl  # noqa: E402
@@ -132,6 +137,71 @@ class Selection(unittest.TestCase):
 
     def test_revert_takes_only_rows_that_were_applied(self):
         self.assertEqual(self.names(dsl.selected(self.PLAN, self.Args(), "revert")), ["o/d"])
+
+    def test_revert_honours_the_property(self):
+        plan = {"rows": self.PLAN["rows"] + [{**row(repository="o/e"), "action": "enable", "result": {"applied": True}}]}
+        self.assertEqual(self.names(dsl.selected(plan, self.Args(property="Synthetic=true"), "revert")), ["o/d"])
+
+
+class ApplyOne(unittest.TestCase):
+    SETUP = {"state": "configured", "languages": ["python"], "query_suite": "extended", "threat_model": "remote",
+             "runner_type": "standard", "runner_label": None}
+
+    def run_one(self, setup, patch=None, confirm=None, previous=None):
+        r = row(**({"result": previous} if previous else {}))
+        calls = []
+
+        def gh_json(path):
+            calls.append("GET")
+            if len(calls) > 1 and confirm is not None:
+                raise confirm
+            return setup
+
+        def fake_patch(_row, body):
+            calls.append("PATCH")
+            if patch:
+                raise patch
+            return {"run_url": "u"}
+
+        with mock.patch.object(dsl, "gh_json", gh_json), mock.patch.object(dsl, "patch", fake_patch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = dsl.apply_one(r, "actions", dsl.payload(r, ["python", "actions"]))
+        return ok, r.get("result"), calls
+
+    def test_a_setup_that_changed_since_the_plan_is_not_overwritten(self):
+        ok, result, calls = self.run_one({**self.SETUP, "languages": ["python", "csharp"]})
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["GET"])
+        self.assertIn("stale plan: languages changed", result["error"])
+        ok, result, calls = self.run_one({**self.SETUP, "query_suite": "default"})
+        self.assertEqual((ok, calls), (False, ["GET"]))
+
+    def test_a_failed_confirmation_keeps_the_accepted_write_revertible(self):
+        ok, result, calls = self.run_one(self.SETUP, confirm=RuntimeError("HTTP 502"))
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["GET", "PATCH", "GET"])
+        self.assertEqual((result["applied"], result["confirmed"]), (True, None))
+
+    def test_a_rerun_after_an_accepted_write_keeps_applied(self):
+        ok, result, calls = self.run_one({**self.SETUP, "languages": ["python", "actions"]}, previous={"applied": True})
+        self.assertEqual((ok, calls, result["applied"], result["confirmed"]), (True, ["GET"], True, True))
+        ok, result, _ = self.run_one(self.SETUP, patch=RuntimeError("HTTP 500"), previous={"applied": True})
+        self.assertEqual((ok, result["applied"]), (False, True))
+
+
+class Revert(unittest.TestCase):
+    def test_a_failed_rollback_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.json"
+            plan.write_text(json.dumps({"rows": [{**row(), "action": "enable", "result": {"applied": True}}]}), encoding="utf-8")
+
+            def fail(_row, _body):
+                raise RuntimeError("HTTP 403")
+
+            with mock.patch.object(dsl, "patch", fail), contextlib.redirect_stdout(io.StringIO()):
+                code = dsl.main(["revert", "--plan", str(plan), "--pause", "0", "--apply"])
+            self.assertEqual(code, 1)
+            self.assertTrue(json.loads(plan.read_text(encoding="utf-8"))["rows"][0]["result"]["applied"])
 
 
 if __name__ == "__main__":
