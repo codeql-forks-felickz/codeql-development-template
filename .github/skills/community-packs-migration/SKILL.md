@@ -259,12 +259,20 @@ newer Copilot round, counts earlier `@copilot` comments toward the cap, and stop
 for a human at the cap or timeout. It exits successfully when the review gate
 passes and the PR's checks pass on head. Run `finalize_unit.py` afterwards.
 
-CI must pass **in the PR's own checks** on the reviewed head: `finalize_unit.py`
-reads the PR status check rollup, requires a completed "Build CodeQL Packs" run
-among them, and requires every check run to succeed, be skipped or be neutral
-(`--ci-seconds`, default 90 minutes). A failure blocks. A `workflow_dispatch` run
-does not count because it does not appear in the PR checks. A retarget alone
-does not start CI, and agent pushes may need **Approve and run workflows**.
+CI must pass **in the PR's own checks** on the reviewed head. Only `pull_request`
+runs of "Build CodeQL Packs" count, because `workflow_dispatch` runs do not appear
+in the PR checks; never dispatch CI. `finalize_unit.py` reads those runs for the
+head SHA, requires the latest to succeed, and then requires every check in the PR
+rollup to succeed, be skipped or be neutral (`--ci-seconds`, default 90 minutes).
+A retarget does not fire `pull_request` CI, which is why staging retargets before
+the agent's first push. If the head still has no run, the gate closes and reopens
+the PR **once per head** (intent recorded in the review state directory first).
+Runs on agent pushes land in `action_required`, and the API refuses to approve
+them for same-repository agent PRs, so the gate stops and prints the run URLs for
+a human to click **Approve and run workflows**, then rerun. A failure blocks.
+`address_reviews.py` uses the same CI check while the agent is idle (state in
+`--state-dir`), nudges the agent on failing checks, and stops with the URLs when
+approval is needed.
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

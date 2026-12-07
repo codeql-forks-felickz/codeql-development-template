@@ -160,21 +160,36 @@ class ForkCi(unittest.TestCase):
         self.assertEqual(final.checks_state([self.CI, {"__typename": "StatusContext", "state": "ERROR"}]),
                          "fail")
 
-    def test_gate_waits_for_head_checks_and_blocks_on_failure_or_moved_head(self):
-        view = lambda rollup, sha="head": {"headRefOid": sha, "statusCheckRollup": rollup}
-        running = {**self.CI, "status": "IN_PROGRESS"}
-        with patch.object(stage, "gh_json", side_effect=[view([running]), view([self.CI])]), \
-                patch.object(final.time, "sleep"):
-            self.assertEqual(final.ci_gate(1, "head", 60, 1), "passed")
-        with patch.object(stage, "gh_json", return_value=view([{**self.CI, "conclusion": "FAILURE"}])):
-            with self.assertRaisesRegex(ValueError, "failed"):
-                final.ci_gate(1, "head", 60, 1)
-        with patch.object(stage, "gh_json", return_value=view([self.CI], "newer")):
-            with self.assertRaisesRegex(ValueError, "head changed"):
-                final.ci_gate(1, "head", 60, 1)
-        with patch.object(stage, "gh_json", return_value=view([])):
-            with self.assertRaisesRegex(ValueError, "Approve and run workflows"):
-                final.ci_gate(1, "head", 0, 1)
+    def run_(self, status="completed", conclusion="success", run_id=1):
+        return {"id": run_id, "name": "Build CodeQL Packs", "head_sha": "head", "status": status,
+                "conclusion": conclusion, "created_at": f"2026-12-07T12:0{run_id}:00Z",
+                "html_url": f"https://ci/run/{run_id}"}
+
+    def test_gate_waits_for_the_pull_request_run_and_its_check(self):
+        view = {"headRefOid": "head", "statusCheckRollup": [self.CI]}
+        answers = [{"workflow_runs": [self.run_("in_progress", None)]}, {"workflow_runs": [self.run_()]}, view]
+        with patch.object(stage, "gh_json", side_effect=answers), patch.object(final.time, "sleep"), \
+                patch.object(stage, "command") as run:
+            self.assertEqual(final.ci_gate(1, "head", 60, 1, Path("unused")), "https://ci/run/1")
+        run.assert_not_called()
+
+    def test_approval_and_failure_stop_with_run_urls(self):
+        waiting = {"workflow_runs": [self.run_(conclusion="action_required", run_id=2),
+                                     self.run_(conclusion="action_required")]}
+        with patch.object(stage, "gh_json", return_value=waiting):
+            with self.assertRaisesRegex(ValueError, "Approve and run workflows.*run/2 https://ci/run/1"):
+                final.ci_gate(1, "head", 60, 1, Path("unused"))
+        with patch.object(stage, "gh_json", return_value={"workflow_runs": [self.run_(conclusion="failure")]}):
+            with self.assertRaisesRegex(ValueError, "failed.*run/1"):
+                final.ci_gate(1, "head", 60, 1, Path("unused"))
+
+    def test_head_without_a_run_is_closed_and_reopened_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(stage, "gh_json", return_value={"workflow_runs": []}), \
+                    patch.object(stage, "command") as run:
+                for _ in range(2):
+                    self.assertEqual(final.ci_status(1, "head", Path(tmp)), ("pending", []))
+            self.assertEqual([c.args[2] for c in run.call_args_list], ["close", "reopen"])
 class Publishing(unittest.TestCase):
     def test_template_structure_is_required_in_order(self):
         template = "## Summary\n<!-- keep -->\n## Tests\n- [ ] Validated\n"

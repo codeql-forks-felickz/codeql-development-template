@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import finalize_unit as final
 import stage_unit as stage
@@ -62,7 +64,7 @@ def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[d
     return "stop" if len(nudges) >= limit else "nudge"
 
 
-def loop(number: int, unit: str, limit: int, poll: int, seconds: int) -> str:
+def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Path) -> str:
     deadline = time.monotonic() + seconds
     while True:
         pr = final.read_pr(number)
@@ -73,9 +75,12 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int) -> str:
         nudges = [c for c in final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
                   if is_nudge(c)]
         since = final.retarget_time(number)
-        checks = final.read_checks(number, head)
+        busy = agent_busy(pr["html_url"])
+        # CI is read only for an idle agent, whose head is final; ci_status may close and
+        # reopen the PR once when the head has no pull_request run.
+        checks, urls = ("pending", []) if busy else final.ci_status(number, head, state)
         action = decide(head, reviews, final.read_threads(number), comments, nudges,
-                        agent_busy(pr["html_url"]), since, limit, checks)
+                        busy, since, limit, checks)
         print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks}: {action}",
               file=sys.stderr)
         if action == "pass":
@@ -84,6 +89,9 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int) -> str:
             raise ValueError(f"open Copilot findings or failing checks remain after {limit} requests; a human decides next")
         if action == "nudge":
             stage.command("gh", "pr", "comment", str(number), "-R", stage.FORK, "--body", NUDGE)
+        elif checks == "approve":
+            raise ValueError("fork CI is waiting for 'Approve and run workflows'; approve these runs, "
+                             f"then rerun: {' '.join(urls)}")
         if time.monotonic() >= deadline:
             raise ValueError("timed out before the review and CI gates passed; rerun to continue")
         time.sleep(poll)
@@ -96,11 +104,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-iterations", type=int, default=5, help="most @copilot requests per PR")
     parser.add_argument("--poll-seconds", type=int, default=120)
     parser.add_argument("--timeout-seconds", type=int, default=4 * 3600)
+    parser.add_argument("--state-dir", type=Path, default=Path(tempfile.gettempdir()) / "ccp-review-state",
+                        help="records the one close and reopen per head that starts CI")
     args = parser.parse_args(argv)
     if args.max_iterations < 1 or args.poll_seconds < 1:
         parser.error("--max-iterations and --poll-seconds must be positive")
     try:
-        print(loop(args.pr, args.unit, args.max_iterations, args.poll_seconds, args.timeout_seconds))
+        print(loop(args.pr, args.unit, args.max_iterations, args.poll_seconds, args.timeout_seconds,
+                   args.state_dir))
     except (ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

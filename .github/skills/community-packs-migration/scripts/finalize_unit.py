@@ -223,28 +223,70 @@ def checks_state(rollup: list[dict]) -> str:
     return state
 
 
-def read_checks(number: int, sha: str) -> str:
+def pr_ci_runs(sha: str) -> list[dict]:
+    """pull_request runs of fork CI for this exact commit, newest first."""
+    runs = stage.gh_json("api", f"repos/{stage.FORK}/actions/runs?event=pull_request&head_sha={sha}&per_page=50")
+    return sorted([r for r in runs.get("workflow_runs", [])
+                   if r.get("name") == CI_WORKFLOW and r.get("head_sha") == sha],
+                  key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
+
+
+def reopen_once(number: int, sha: str, state: Path) -> bool:
+    """A retarget does not fire pull_request CI, but close and reopen does. Once per head,
+    with the intent recorded first so an uncertain outcome is never repeated."""
+    state.mkdir(parents=True, exist_ok=True)
+    try:
+        with (state / f"{number}-{sha}.reopened").open("x", encoding="utf-8") as file:
+            file.write("One close and reopen attempted to start CI. Check the PR is open.\n")
+    except FileExistsError:
+        return False
+    stage.command("gh", "pr", "close", str(number), "-R", stage.FORK)
+    try:
+        stage.command("gh", "pr", "reopen", str(number), "-R", stage.FORK)
+    except RuntimeError as exc:
+        raise RuntimeError(f"fork PR {number} was closed to start CI but did not reopen ({exc}); "
+                           f"run gh pr reopen {number} -R {stage.FORK}") from None
+    return True
+
+
+def ci_status(number: int, sha: str, state: Path) -> tuple[str, list[str]]:
+    """pass, pending, fail or approve for the PR head, with the run URLs that matter.
+    Only pull_request runs count: they are the ones shown in the PR checks."""
+    runs = pr_ci_runs(sha)
+    if not runs:
+        reopen_once(number, sha, state)
+        return "pending", []
+    waiting = [r["html_url"] for r in runs if r.get("conclusion") == "action_required"]
+    latest = runs[0]
+    if latest.get("conclusion") == "action_required":
+        return "approve", waiting
+    if latest.get("status") != "completed":
+        return "pending", [latest["html_url"]]
+    if latest.get("conclusion") != "success":
+        return "fail", [latest["html_url"]]
     view = stage.gh_json("pr", "view", str(number), "-R", stage.FORK, "--json", "headRefOid,statusCheckRollup")
     if view["headRefOid"] != sha:
         raise ValueError("fork PR head changed while checking CI; rerun finalization")
-    return checks_state(view.get("statusCheckRollup") or [])
+    return checks_state(view.get("statusCheckRollup") or []), [latest["html_url"]]
 
 
-def ci_gate(number: int, sha: str, seconds: int, poll: int) -> str:
-    """Require the PR's own checks, including fork CI, to pass on the reviewed head."""
+def ci_gate(number: int, sha: str, seconds: int, poll: int, state: Path) -> str:
+    """Require fork CI to pass in the PR's own checks on the reviewed head; returns the run URL."""
     deadline = time.monotonic() + seconds
     while True:
-        state = read_checks(number, sha)
-        if state == "pass":
-            return "passed"
-        if state == "fail":
-            raise ValueError("fork PR checks failed on the reviewed head; the agent must fix them")
+        status, urls = ci_status(number, sha, state)
+        if status == "pass":
+            return urls[0]
+        if status == "fail":
+            raise ValueError(f"fork PR checks failed on the reviewed head: {' '.join(urls)}")
+        if status == "approve":
+            # The API refuses approval for same-repository agent PRs, so a human must click it.
+            raise ValueError("fork CI is waiting for 'Approve and run workflows'; approve these runs, "
+                             f"then rerun: {' '.join(urls)}")
         if time.monotonic() >= deadline:
-            raise ValueError(f"no passing '{CI_WORKFLOW}' run on the reviewed head before the timeout; "
-                             "agent pushes may need 'Approve and run workflows', and a retarget alone "
-                             "does not start CI")
+            raise ValueError(f"no passing '{CI_WORKFLOW}' pull_request run on the reviewed head "
+                             "before the timeout; rerun to keep waiting")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
-
 
 def require_clean(repo: Path) -> None:
     if stage.git(repo, "status", "--porcelain"):
@@ -296,7 +338,7 @@ def finalize(args: argparse.Namespace) -> dict:
     since = retarget_time(args.pr)
     pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
-    ci = ci_gate(args.pr, head, args.ci_seconds, args.poll_seconds)
+    ci = ci_gate(args.pr, head, args.ci_seconds, args.poll_seconds, state)
     stage.git(args.ccp, "fetch", "origin", "main", f"refs/pull/{args.pr}/head")
     stage.git(args.ccp, "fetch", f"https://github.com/{stage.UPSTREAM}.git", "main")
     upstream = stage.git(args.ccp, "rev-parse", "FETCH_HEAD")
