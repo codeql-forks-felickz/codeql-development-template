@@ -50,12 +50,12 @@ def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[d
            nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass") -> str:
     """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state.
     Pure, so the policy is testable offline."""
-    if final.review_gate(head, reviews, threads, comments, since) and checks == "pass":
+    if final.review_gate(head, reviews, threads, comments, since, replied_ok=True) and checks == "pass":
         return "pass"
     rounds = copilot_rounds(reviews)
     if busy or not rounds or rounds[-1].get("commit_id") != head:
         return "wait"
-    if (all(final.thread_settled(t) for t in threads) and final.body_clean(rounds[-1].get("body"))
+    if (all(final.thread_ready(t) for t in threads) and final.body_clean(rounds[-1].get("body"))
             and checks != "fail"):
         return "wait"  # nothing for the agent; a clean review or CI result is still due
     last = max((n["created_at"] for n in nudges), default="")
@@ -84,6 +84,10 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
         print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks}: {action}",
               file=sys.stderr)
         if action == "pass":
+            # Replied threads are resolved only now: clean round on head and CI passed.
+            final.resolve_replied(number)
+            if final.read_pr(number)["head"]["sha"] != head or not final.read_reviews(number, head, since):
+                raise ValueError("review gate changed while resolving replied threads; rerun")
             return "pass"
         if action == "stop":
             raise ValueError(f"open Copilot findings or failing checks remain after {limit} requests; a human decides next")

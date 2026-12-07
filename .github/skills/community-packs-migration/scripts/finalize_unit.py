@@ -28,6 +28,7 @@ query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
       reviewThreads(first:100, after:$cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          id
           isResolved
           comments(first:100) {
             pageInfo { hasNextPage }
@@ -55,16 +56,27 @@ V2_FINDINGS = re.compile(r"previously missed|needs a closer look|changes recomme
                          r"\b\d+ open issues?\b", re.I)
 
 
-def thread_settled(thread: dict) -> bool:
-    """A Copilot thread passes only when resolved after a reply from someone other than the reviewer."""
+def thread_replied(thread: dict) -> bool:
+    """A Copilot thread has a reply from someone other than the reviewer (or is not Copilot's)."""
     nodes = thread["comments"]["nodes"]
     first = next((i for i, c in enumerate(nodes) if is_copilot((c.get("author") or {}).get("login"))), None)
     if first is None:
         return True
-    if not thread["isResolved"] or thread["comments"]["pageInfo"]["hasNextPage"]:
+    if thread["comments"]["pageInfo"]["hasNextPage"]:
         return False
     return any((c.get("author") or {}).get("login") and not is_copilot(c["author"]["login"])
                for c in nodes[first + 1:])
+
+
+def thread_settled(thread: dict) -> bool:
+    """A Copilot thread passes only when resolved after a reply from someone other than the reviewer."""
+    return thread_replied(thread) and (thread["isResolved"] or not any(
+        is_copilot((c.get("author") or {}).get("login")) for c in thread["comments"]["nodes"]))
+
+
+def thread_ready(thread: dict) -> bool:
+    """Settled, or replied and only waiting for the harness to resolve it after a clean round."""
+    return thread_settled(thread) or thread_replied(thread)
 
 
 def body_clean(body: str | None) -> bool:
@@ -80,9 +92,10 @@ def body_clean(body: str | None) -> bool:
 
 
 def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
-                since: str | None = None) -> bool:
-    """One clean Copilot round on head; with since, the round must postdate the retarget to main."""
-    if not all(thread_settled(t) for t in threads):
+                since: str | None = None, replied_ok: bool = False) -> bool:
+    """One clean Copilot round on head; with since, the round must postdate the retarget to main.
+    With replied_ok, replied but unresolved threads count, so the harness may resolve them."""
+    if not all((thread_ready if replied_ok else thread_settled)(t) for t in threads):
         return False
     rounds = sorted(
         [r for r in reviews if is_copilot((r.get("user") or {}).get("login"))
@@ -131,10 +144,28 @@ def read_threads(number: int) -> list[dict]:
         cursor = connection["pageInfo"]["endCursor"]
 
 
-def read_reviews(number: int, head: str, since: str | None = None) -> bool:
+def read_reviews(number: int, head: str, since: str | None = None, replied_ok: bool = False) -> bool:
     reviews = api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
     comments = api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
-    return review_gate(head, reviews, read_threads(number), comments, since)
+    return review_gate(head, reviews, read_threads(number), comments, since, replied_ok)
+
+
+RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+
+
+def resolve_replied(number: int) -> list[str]:
+    """Resolve Copilot threads that have a reply, once a clean round on head and CI have passed.
+    Threads without a reply are never resolved here. Returns and logs the resolved thread ids."""
+    resolved = []
+    for thread in read_threads(number):
+        if thread["isResolved"] or thread_settled(thread) or not thread_replied(thread):
+            continue
+        response = stage.gh_json("api", "graphql", "-f", f"query={RESOLVE}", "-f", f"id={thread['id']}")
+        if response.get("errors") or not response["data"]["resolveReviewThread"]["thread"]["isResolved"]:
+            raise ValueError(f"could not resolve review thread {thread['id']}")
+        print(f"resolved replied Copilot thread {thread['id']} on PR {number}", file=sys.stderr)
+        resolved.append(thread["id"])
+    return resolved
 
 
 def validate_pr(pr: dict, unit: str) -> None:
@@ -183,7 +214,7 @@ def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path,
         validate_pr(pr, unit)
         if pr["base"]["ref"] != "main":
             raise ValueError("fork PR base changed during review")
-        if read_reviews(number, pr["head"]["sha"], since):
+        if read_reviews(number, pr["head"]["sha"], since, replied_ok=True):
             latest = read_pr(number)
             if latest["head"]["sha"] == pr["head"]["sha"]:
                 return latest
@@ -339,6 +370,9 @@ def finalize(args: argparse.Namespace) -> dict:
     pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     ci = ci_gate(args.pr, head, args.ci_seconds, args.poll_seconds, state)
+    resolved = resolve_replied(args.pr)
+    if read_pr(args.pr)["head"]["sha"] != head or not read_reviews(args.pr, head, since):
+        raise ValueError("review gate changed while resolving replied threads; rerun finalization")
     stage.git(args.ccp, "fetch", "origin", "main", f"refs/pull/{args.pr}/head")
     stage.git(args.ccp, "fetch", f"https://github.com/{stage.UPSTREAM}.git", "main")
     upstream = stage.git(args.ccp, "rev-parse", "FETCH_HEAD")
@@ -365,7 +399,8 @@ def finalize(args: argparse.Namespace) -> dict:
     stage.scan_tree(args.ccp, base)
     current = ensure_snapshot(args.pr, head, base)
     stage.deny_text(current["title"] + "\n" + (current.get("body") or ""))
-    result = {"fork_pr": pr["html_url"], "head": head, "fork_ci": ci, "local_gates": "passed",
+    result = {"fork_pr": pr["html_url"], "head": head, "fork_ci": ci, "resolved_threads": resolved,
+              "local_gates": "passed",
               "measure": "passed" if args.measure_db else "not requested", "upstream_pr": None}
     if not args.confirm_upstream:
         return result

@@ -54,6 +54,11 @@ class Decide(unittest.TestCase):
         self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "pending"), "wait")
         self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "fail"), "nudge")
 
+    def test_replied_but_unresolved_threads_do_not_nudge_and_pass_with_ci(self):
+        replied = [thread(replied=True)]
+        self.assertEqual(addr.decide("head", [review(5)], replied, [], [], False, None, 5, "pending"), "wait")
+        self.assertEqual(addr.decide("head", [review(5)], replied, [], [], False, None, 5), "pass")
+
     def test_earlier_manual_copilot_mentions_count_toward_the_cap(self):
         self.assertTrue(addr.is_nudge({"body": "@copilot please address the open threads"}))
         self.assertFalse(addr.is_nudge({"body": "Looks good"}))

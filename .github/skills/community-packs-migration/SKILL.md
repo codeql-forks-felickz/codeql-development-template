@@ -232,6 +232,14 @@ ignored. A finding fixed by a push is followed by that new head's automatic
 review. One clean round is enough. The body check fails closed: an unrecognized
 summary blocks until a human reads it.
 
+Every Copilot thread needs a reply (fix or reason) before it is resolved. The
+cloud agent replies but may not resolve. A Copilot thread with a reply from anyone
+other than the reviewer may be **resolved by the harness**, but only once a clean
+Copilot round exists on the current head and the PR checks pass on that head.
+Both `address_reviews.py` and `finalize_unit.py` then resolve those threads, log
+each thread id (`resolved_threads` in the finalize result), and recheck the strict
+gate. Threads with no reply stay open and trigger another `@copilot` request.
+
 Retargeting is not a push and may not trigger a review. The default
 missing-review timeout is 30 minutes (`--wait-seconds 1800`). Only when no
 Copilot review submitted after the retarget exists for the current head after

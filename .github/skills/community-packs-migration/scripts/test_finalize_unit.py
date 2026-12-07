@@ -56,6 +56,27 @@ class ReviewGate(unittest.TestCase):
         thread["comments"]["nodes"].append({"author": {"login": "Copilot"}, "body": "Fixed in abc."})
         self.assertTrue(final.review_gate("head", rounds, [thread], []))
 
+    def test_replied_threads_wait_for_the_harness_and_unreplied_threads_block(self):
+        thread = {"id": "T1", "isResolved": False, "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+            {"author": {"login": BOT}, "body": "Please fix this."}]}}
+        rounds = [review(1), review(2)]
+        self.assertFalse(final.review_gate("head", rounds, [thread], [], replied_ok=True))
+        thread["comments"]["nodes"].append({"author": {"login": "Copilot"}, "body": "Fixed in abc."})
+        self.assertFalse(final.review_gate("head", rounds, [thread], []))
+        self.assertTrue(final.review_gate("head", rounds, [thread], [], replied_ok=True))
+
+    def test_harness_resolves_only_replied_copilot_threads(self):
+        def node(tid, resolved, *authors):
+            return {"id": tid, "isResolved": resolved, "comments": {"pageInfo": {"hasNextPage": False},
+                    "nodes": [{"author": {"login": a}, "body": "x"} for a in authors]}}
+        threads = [node("replied", False, BOT, "Copilot"), node("unreplied", False, BOT),
+                   node("done", True, BOT, "Copilot"), node("human", False, "someone")]
+        ok = {"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}
+        with patch.object(final, "read_threads", return_value=threads), \
+                patch.object(stage, "gh_json", return_value=ok) as call:
+            self.assertEqual(final.resolve_replied(1), ["replied"])
+        self.assertIn("id=replied", call.call_args.args)
+
     def test_pending_dismissed_and_other_bots_do_not_count(self):
         for state in ["PENDING", "DISMISSED"]:
             two = {**review(2), "state": state}
@@ -228,7 +249,10 @@ class Publishing(unittest.TestCase):
                     patch.object(final, "retarget_time", return_value=None), \
                     patch.object(final, "ci_gate", return_value="passed"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
+                    patch.object(final, "resolve_replied", return_value=[]), \
+                    patch.object(final, "read_pr", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
+                    patch.object(final, "read_reviews", return_value=True), \
                     patch.object(stage, "scan_tree"), \
                     patch.object(final.cpm, "run_checks", return_value={"ok": True}):
                 result = final.finalize(args)
@@ -267,6 +291,8 @@ class Publishing(unittest.TestCase):
                     patch.object(final, "retarget_time", return_value=None), \
                     patch.object(final, "ci_gate", return_value="passed"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
+                    patch.object(final, "resolve_replied", return_value=[]), \
+                    patch.object(final, "read_pr", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
                     patch.object(final, "read_reviews", return_value=True), \
                     patch.object(stage, "scan_tree"), \
