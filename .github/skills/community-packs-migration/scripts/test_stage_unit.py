@@ -92,7 +92,8 @@ class Staging(unittest.TestCase):
         self.manifest = self.root / "manifest.json"
         self.manifest.write_text(json.dumps({"language": "csharp", "units": [unit()]}))
         self.args = argparse.Namespace(unit="cs-07", manifest=self.manifest, ccp=self.checkout,
-                                       work=self.work, requirements=None, replace=[], dry_run=True)
+                                       work=self.work, requirements=None, replace=[], dry_run=True,
+                                       pr_wait_seconds=0, poll_seconds=1)
         self.env = patch.dict(os.environ, {"CCP_EXTRA_DENY": ""})
         self.env.start()
 
@@ -240,6 +241,20 @@ class Staging(unittest.TestCase):
         self.assertIn("already pushed", str(caught.exception))
         self.assertIn("gh agent-task create", str(caught.exception))
         self.assertNotIn("GH_TOKEN", seen["env"])
+
+    def test_agent_pr_is_retargeted_to_main_as_soon_as_it_opens(self):
+        url = f"https://github.com/{stage.FORK}/pull/15"
+        answers = [[], [{"number": 15, "url": url}], {"baseRefName": "main"}]
+        with patch.object(stage, "gh_json", side_effect=answers), \
+                patch.object(stage, "command") as run, patch.object(stage.time, "sleep"):
+            self.assertEqual(stage.retarget_agent_pr("staging/cs-07", 60, 1), url)
+        run.assert_called_once_with("gh", "pr", "edit", "15", "-R", stage.FORK, "--base", "main")
+
+    def test_missing_or_unconfirmed_retarget_says_staging_already_happened(self):
+        for answers in ([[]], [[{"number": 15, "url": "u"}], {"baseRefName": "staging/cs-07"}]):
+            with patch.object(stage, "gh_json", side_effect=answers), patch.object(stage, "command"):
+                with self.assertRaisesRegex(RuntimeError, "Do not rerun staging.*--base main"):
+                    stage.retarget_agent_pr("staging/cs-07", 0, 1)
 
     def test_source_key_selects_a_grouped_query_by_file_stem(self):
         files = source_files()

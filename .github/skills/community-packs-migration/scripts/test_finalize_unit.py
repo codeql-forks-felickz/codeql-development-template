@@ -91,25 +91,18 @@ class ReviewGate(unittest.TestCase):
 
 
 class Retargeting(unittest.TestCase):
-    def test_retarget_is_confirmed_before_staging_deletion(self):
-        events = []
-        def read(number):
-            events.append("read")
-            return pr("staging/cs-07") if len(events) == 1 else pr()
-        def run(*args):
-            events.append("delete" if "DELETE" in args else "retarget")
-            return ""
-        with patch.object(final, "read_pr", side_effect=read), patch.object(stage, "command", side_effect=run):
-            final.retarget(1, "cs-07", True)
-        self.assertEqual(events, ["read", "retarget", "read", "delete"])
+    def test_main_base_is_confirmed_before_staging_deletion(self):
+        with patch.object(final, "read_pr", return_value=pr()), patch.object(stage, "command") as run:
+            final.require_main(1, "cs-07", True)
+        run.assert_called_once()
+        self.assertIn("DELETE", run.call_args.args)
 
-    def test_failed_or_unconfirmed_retarget_never_deletes_the_base(self):
+    def test_staging_base_is_rejected_without_retargeting_or_deleting(self):
         with patch.object(final, "read_pr", return_value=pr("staging/cs-07")), \
                 patch.object(stage, "command") as run:
-            with self.assertRaisesRegex(ValueError, "not confirmed"):
-                final.retarget(1, "cs-07", True)
-        self.assertFalse(any("DELETE" in c.args for c in run.call_args_list))
-
+            with self.assertRaisesRegex(ValueError, "--base main"):
+                final.require_main(1, "cs-07", True)
+        run.assert_not_called()
     def test_existing_head_review_blocks_manual_fallback(self):
         with patch.object(final, "read_pr", return_value=pr()), \
                 patch.object(final, "read_reviews", return_value=False) as read, \
@@ -153,27 +146,35 @@ class Retargeting(unittest.TestCase):
 
 
 class ForkCi(unittest.TestCase):
-    def run_(self, status, conclusion=None, sha="head"):
-        return {"id": 1, "head_sha": sha, "status": status, "conclusion": conclusion,
-                "created_at": "2026-12-07T12:00:00Z", "html_url": "https://ci/run/1"}
+    CI = {"__typename": "CheckRun", "workflowName": "Build CodeQL Packs", "name": "Build",
+          "status": "COMPLETED", "conclusion": "SUCCESS"}
 
-    def test_dispatches_once_per_head_and_waits_for_success(self):
-        answers = [{"workflow_runs": []}, {"workflow_runs": [self.run_("in_progress")]},
-                   {"workflow_runs": [self.run_("completed", "success")]}]
-        with patch.object(stage, "gh_json", side_effect=answers), \
-                patch.object(stage, "command") as run, patch.object(final.time, "sleep"):
-            self.assertEqual(final.ci_gate("copilot/unit", "head", 60, 1), "https://ci/run/1")
-        run.assert_called_once_with("gh", "workflow", "run", "ci.yml", "-R", stage.FORK,
-                                    "--ref", "copilot/unit")
+    def test_requires_fork_ci_among_completed_successful_checks(self):
+        self.assertEqual(final.checks_state([]), "pending")
+        self.assertEqual(final.checks_state([self.CI, {**self.CI, "workflowName": "Other",
+                                                       "conclusion": "SKIPPED"}]), "pass")
+        self.assertEqual(final.checks_state([{**self.CI, "status": "IN_PROGRESS"}]), "pending")
+        self.assertEqual(final.checks_state([self.CI, {"__typename": "StatusContext", "state": "PENDING"}]),
+                         "pending")
+        self.assertEqual(final.checks_state([{**self.CI, "conclusion": "FAILURE"}]), "fail")
+        self.assertEqual(final.checks_state([self.CI, {"__typename": "StatusContext", "state": "ERROR"}]),
+                         "fail")
 
-    def test_existing_run_for_head_is_reused_and_failure_blocks(self):
-        failed = {"workflow_runs": [self.run_("completed", "failure"), self.run_("completed", "success", "old")]}
-        with patch.object(stage, "gh_json", return_value=failed), patch.object(stage, "command") as run:
-            with self.assertRaisesRegex(ValueError, "failure"):
-                final.ci_gate("copilot/unit", "head", 60, 1)
-        run.assert_not_called()
-
-
+    def test_gate_waits_for_head_checks_and_blocks_on_failure_or_moved_head(self):
+        view = lambda rollup, sha="head": {"headRefOid": sha, "statusCheckRollup": rollup}
+        running = {**self.CI, "status": "IN_PROGRESS"}
+        with patch.object(stage, "gh_json", side_effect=[view([running]), view([self.CI])]), \
+                patch.object(final.time, "sleep"):
+            self.assertEqual(final.ci_gate(1, "head", 60, 1), "passed")
+        with patch.object(stage, "gh_json", return_value=view([{**self.CI, "conclusion": "FAILURE"}])):
+            with self.assertRaisesRegex(ValueError, "failed"):
+                final.ci_gate(1, "head", 60, 1)
+        with patch.object(stage, "gh_json", return_value=view([self.CI], "newer")):
+            with self.assertRaisesRegex(ValueError, "head changed"):
+                final.ci_gate(1, "head", 60, 1)
+        with patch.object(stage, "gh_json", return_value=view([])):
+            with self.assertRaisesRegex(ValueError, "Approve and run workflows"):
+                final.ci_gate(1, "head", 0, 1)
 class Publishing(unittest.TestCase):
     def test_template_structure_is_required_in_order(self):
         template = "## Summary\n<!-- keep -->\n## Tests\n- [ ] Validated\n"
@@ -208,9 +209,9 @@ class Publishing(unittest.TestCase):
             with patch.dict(os.environ, {"CCP_EXTRA_DENY": "PrivateFixtureName"}), \
                     patch.object(stage, "git", side_effect=git), \
                     patch.object(stage, "command") as command, \
-                    patch.object(final, "retarget", return_value=pr()), \
+                    patch.object(final, "require_main", return_value=pr()), \
                     patch.object(final, "retarget_time", return_value=None), \
-                    patch.object(final, "ci_gate", return_value="https://ci/run"), \
+                    patch.object(final, "ci_gate", return_value="passed"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
                     patch.object(stage, "scan_tree"), \
@@ -247,9 +248,9 @@ class Publishing(unittest.TestCase):
                     patch.object(stage, "git", side_effect=git), \
                     patch.object(stage, "command", return_value="https://github.com/upstream/repo/pull/2") as cmd, \
                     patch.object(stage, "gh_json", return_value={"sha": "base"}), \
-                    patch.object(final, "retarget", return_value=pr()), \
+                    patch.object(final, "require_main", return_value=pr()), \
                     patch.object(final, "retarget_time", return_value=None), \
-                    patch.object(final, "ci_gate", return_value="https://ci/run"), \
+                    patch.object(final, "ci_gate", return_value="passed"), \
                     patch.object(final, "wait_reviews", return_value=pr()), \
                     patch.object(final, "ensure_snapshot", return_value=pr()), \
                     patch.object(final, "read_reviews", return_value=True), \

@@ -49,6 +49,11 @@ class Decide(unittest.TestCase):
         self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False,
                                      "2026-12-07T12:30:00Z", 5), "wait")
 
+    def test_ci_must_pass_and_failing_checks_on_a_clean_round_nudge(self):
+        settled = [thread(resolved=True, replied=True)]
+        self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "pending"), "wait")
+        self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "fail"), "nudge")
+
     def test_earlier_manual_copilot_mentions_count_toward_the_cap(self):
         self.assertTrue(addr.is_nudge({"body": "@copilot please address the open threads"}))
         self.assertFalse(addr.is_nudge({"body": "Looks good"}))

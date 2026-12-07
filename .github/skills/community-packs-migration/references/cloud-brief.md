@@ -20,7 +20,8 @@ leave duplicate query ids, obsolete help or tests, or temporary reference files.
 
 1. Work and publish only in this fork. Never push to upstream or open a pull
    request in another repository. Open your own fork pull request against the
-   branch you started from. The local coordinator will retarget it later.
+   branch you started from. The local coordinator retargets it to `main` soon after
+   it opens so CI and review cover the whole unit; keep working on the same branch.
 2. Never mention provenance, another development repository, its issues or pull
    requests, a tracker, internal repositories, customers, or application names
    in public text, code, tests, comments, commits or the pull request.

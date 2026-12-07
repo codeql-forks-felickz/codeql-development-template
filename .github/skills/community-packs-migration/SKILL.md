@@ -177,6 +177,14 @@ gh agent-task create -R codeql-forks-felickz/CodeQL-Community-Packs --base stagi
 push, the error says the branch is already on the fork and prints the exact
 command to create the task by hand; do not rerun staging.
 
+Then the script waits for the agent PR (`--pr-wait-seconds`, default 15 minutes)
+and **retargets it to fork `main`** with `gh pr edit <n> --base main`, keeping the
+staging branch. Fork CI ("Build CodeQL Packs") runs only on pull requests to
+`main`, so this makes CI run in the PR's own checks on every agent push, and
+Copilot review covers the staging commit plus the agent changes from the start.
+If the PR does not appear or the retarget is not confirmed, the error says the
+push and task already happened and prints the manual `gh pr edit` command.
+
 The CLI has no model or effort flag. Use the fork's `query-contributor` profile
 with its configured ql-mcp, not a guessed CLI option. The rendered
 [cloud brief](references/cloud-brief.md) carries the constraints; source
@@ -204,11 +212,11 @@ dedicated fork worktree, the local `spec.json` from staging, and the pinned CLI:
 python scripts\finalize_unit.py cs-07 --pr <fork-pr> --ccp <dedicated-worktree> --spec <work>\cs-07\spec.json --codeql <cli> --delete-staging
 ```
 
-This command **writes to the fork PR**: it retargets it to fork `main` so review
-covers both the staging commit and agent changes. Only after a fresh read
-confirms that base may `--delete-staging` delete `staging/cs-NN`. Deleting a PR
-base first closes the PR. Cleanup is opt-in and should run only once; a failed
-retarget never authorizes deleting the branch.
+The finalizer does not retarget. It requires the fork PR base to already be
+`main` (staging did that) and otherwise stops with the `gh pr edit` command.
+Only after a fresh read confirms that base may `--delete-staging` delete
+`staging/cs-NN`. Deleting a PR base first closes the PR. Cleanup is opt-in and
+should run only once.
 
 The fork auto-requests Copilot review on new pushes and drafts, with effort Max.
 The gate passes when **the latest completed Copilot review is on the current
@@ -236,31 +244,27 @@ one more bounded timeout, then stops if the gate still does not pass.
 
 ### Address review threads with the cloud agent
 
-Retarget early (`gh pr edit <n> -R <fork> --base main`, keeping staging) so
-later automatic reviews cover the full diff, then run:
+With the PR already based on `main`, run:
 
 ```powershell
 python scripts\address_reviews.py cs-07 --pr <fork-pr> --max-iterations 5
 ```
 
-It polls the fork PR and **writes only PR comments and CI dispatches**. When the agent task for
+It polls the fork PR and **writes only PR comments**. When the agent task for
 that PR is idle, the latest Copilot review is on the current head, and open
-Copilot threads or summary-only findings remain, it posts one `@copilot`
-comment asking the agent to fix or explain each finding, reply on the thread,
-resolve it and push. It posts again only after a newer Copilot round, counts
-earlier `@copilot` comments toward the cap, and stops for a human at the cap or
-timeout. It exits successfully when the review gate passes. Run
-`finalize_unit.py` afterwards.
+Copilot threads, summary-only findings or failing PR checks remain, it posts one
+`@copilot` comment asking the agent to fix or explain each finding, reply on the
+thread, resolve it, fix failing checks and push. It posts again only after a
+newer Copilot round, counts earlier `@copilot` comments toward the cap, and stops
+for a human at the cap or timeout. It exits successfully when the review gate
+passes and the PR's checks pass on head. Run `finalize_unit.py` afterwards.
 
-Fork CI (`ci.yml`, "Build CodeQL Packs") runs on pull requests to `main` only,
-so an agent PR based on `staging/cs-NN` never compiles or tests. Whenever the
-agent is idle, the loop dispatches `gh workflow run ci.yml -R <fork> --ref
-<agent head branch>` once per head commit. `finalize_unit.py` reuses or makes
-that dispatch for the reviewed head and **requires the run to succeed** before
-local gates (`--ci-seconds`, default 90 minutes); a failed run blocks. Adding
-`staging/**` to the fork's `ci.yml` branch filter would remove the dispatch
-step, but changes to fork `main` need the owner's approval.
-
+CI must pass **in the PR's own checks** on the reviewed head: `finalize_unit.py`
+reads the PR status check rollup, requires a completed "Build CodeQL Packs" run
+among them, and requires every check run to succeed, be skipped or be neutral
+(`--ci-seconds`, default 90 minutes). A failure blocks. A `workflow_dispatch` run
+does not count because it does not appear in the PR checks. A retarget alone
+does not start CI, and agent pushes may need **Approve and run workflows**.
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

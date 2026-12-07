@@ -2,7 +2,7 @@
 """Gate a cloud unit locally, then optionally publish one signed squash upstream.
 
 Requires a reviewed local spec from stage_unit.py and a clean, dedicated worktree.
-By default this only retargets the fork PR, waits for review, and runs local gates.
+By default this only checks the fork PR targets main, waits for review and CI, and runs local gates.
 Only --confirm-upstream authorizes pushing a contribution branch to the fork and
 opening a ready upstream PR. No command pushes to the upstream repository.
 """
@@ -14,13 +14,12 @@ import json
 import re
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 import community_packs_migrate as cpm
 import stage_unit as stage
 
-CI_WORKFLOW = "ci.yml"
+CI_WORKFLOW = "Build CodeQL Packs"
 COPILOT_LOGINS = {"copilot-pull-request-reviewer", "copilot-pull-request-reviewer[bot]"}
 REVIEW_QUERY = """
 query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
@@ -147,15 +146,14 @@ def validate_pr(pr: dict, unit: str) -> None:
         raise ValueError("unexpected agent PR base")
 
 
-def retarget(number: int, unit: str, delete_staging: bool) -> dict:
+def require_main(number: int, unit: str, delete_staging: bool) -> dict:
+    """stage_unit retargets the agent PR to main as soon as it opens; finalize only confirms it."""
     pr = read_pr(number)
     validate_pr(pr, unit)
     if pr["base"]["ref"] != "main":
-        stage.command("gh", "pr", "edit", str(number), "-R", stage.FORK, "--base", "main")
-        pr = read_pr(number)
-        validate_pr(pr, unit)
-    if pr["base"]["ref"] != "main":
-        raise ValueError("retarget was not confirmed; staging branch retained")
+        raise ValueError(f"fork PR must target main so CI and review cover the whole unit; run "
+                         f"gh pr edit {number} -R {stage.FORK} --base main, wait for a new push "
+                         "or review, then rerun (staging branch retained)")
     if delete_staging:
         stage.command("gh", "api", "--method", "DELETE",
                       f"repos/{stage.FORK}/git/refs/heads/staging/{unit}")
@@ -206,36 +204,45 @@ def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path,
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
 
 
-def ci_runs(branch: str, sha: str) -> list[dict]:
-    """Dispatched fork CI runs for this exact commit, newest first."""
-    query = urllib.parse.urlencode({"branch": branch, "event": "workflow_dispatch",
-                                    "head_sha": sha, "per_page": 20})
-    runs = stage.gh_json("api", f"repos/{stage.FORK}/actions/workflows/{CI_WORKFLOW}/runs?{query}")
-    return sorted([r for r in runs.get("workflow_runs", []) if r.get("head_sha") == sha],
-                  key=lambda r: (r.get("created_at") or "", r["id"]), reverse=True)
+def checks_state(rollup: list[dict]) -> str:
+    """pass, pending or fail for a PR head's own checks. Fork CI must be among them."""
+    if not any(c.get("workflowName") == CI_WORKFLOW for c in rollup):
+        return "pending"
+    state = "pass"
+    for check in rollup:
+        if check.get("__typename") == "StatusContext":
+            value = check.get("state")
+            if value in ("PENDING", "EXPECTED"):
+                state = "pending"
+            elif value != "SUCCESS":
+                return "fail"
+        elif check.get("status") != "COMPLETED":
+            state = "pending"
+        elif check.get("conclusion") not in ("SUCCESS", "SKIPPED", "NEUTRAL"):
+            return "fail"
+    return state
 
 
-def dispatch_ci(branch: str, sha: str) -> bool:
-    """Fork CI runs on PRs to main only, so agent PRs on staging need a dispatch per head.
-    Idempotent per commit: dispatches only when no run exists for sha."""
-    if ci_runs(branch, sha):
-        return False
-    stage.command("gh", "workflow", "run", CI_WORKFLOW, "-R", stage.FORK, "--ref", branch)
-    return True
+def read_checks(number: int, sha: str) -> str:
+    view = stage.gh_json("pr", "view", str(number), "-R", stage.FORK, "--json", "headRefOid,statusCheckRollup")
+    if view["headRefOid"] != sha:
+        raise ValueError("fork PR head changed while checking CI; rerun finalization")
+    return checks_state(view.get("statusCheckRollup") or [])
 
 
-def ci_gate(branch: str, sha: str, seconds: int, poll: int) -> str:
-    """Require a successful dispatched CI run on the reviewed head; returns its URL."""
-    dispatch_ci(branch, sha)
+def ci_gate(number: int, sha: str, seconds: int, poll: int) -> str:
+    """Require the PR's own checks, including fork CI, to pass on the reviewed head."""
     deadline = time.monotonic() + seconds
     while True:
-        runs = ci_runs(branch, sha)
-        if runs and runs[0].get("status") == "completed":
-            if runs[0].get("conclusion") == "success":
-                return runs[0]["html_url"]
-            raise ValueError(f"fork CI {runs[0].get('conclusion')} on the reviewed head: {runs[0]['html_url']}")
+        state = read_checks(number, sha)
+        if state == "pass":
+            return "passed"
+        if state == "fail":
+            raise ValueError("fork PR checks failed on the reviewed head; the agent must fix them")
         if time.monotonic() >= deadline:
-            raise ValueError("fork CI did not finish on the reviewed head before the timeout; rerun to keep waiting")
+            raise ValueError(f"no passing '{CI_WORKFLOW}' run on the reviewed head before the timeout; "
+                             "agent pushes may need 'Approve and run workflows', and a retarget alone "
+                             "does not start CI")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
 
 
@@ -285,11 +292,11 @@ def finalize(args: argparse.Namespace) -> dict:
     state = args.review_state or args.spec.resolve().parent / "review-requests"
     if state.resolve().is_relative_to(args.ccp.resolve()):
         raise ValueError("--review-state must be outside the checkout")
-    pr = retarget(args.pr, args.unit, args.delete_staging)
+    pr = require_main(args.pr, args.unit, args.delete_staging)
     since = retarget_time(args.pr)
     pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
-    ci = ci_gate(pr["head"]["ref"], head, args.ci_seconds, args.poll_seconds)
+    ci = ci_gate(args.pr, head, args.ci_seconds, args.poll_seconds)
     stage.git(args.ccp, "fetch", "origin", "main", f"refs/pull/{args.pr}/head")
     stage.git(args.ccp, "fetch", f"https://github.com/{stage.UPSTREAM}.git", "main")
     upstream = stage.git(args.ccp, "rev-parse", "FETCH_HEAD")

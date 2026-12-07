@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Keep a fork PR's cloud agent working on its Copilot review threads until the gate passes.
+"""Keep a fork PR's cloud agent working until its review and CI gates pass.
 
 Each poll: if the agent is busy, or the latest push has no Copilot review yet, wait.
-If the gate passes, stop. If open Copilot threads remain and the agent is idle, post
-one @copilot comment asking it to fix or explain, reply, and resolve each thread.
-A new comment is posted only after a newer Copilot review round than the last one,
-and at most --max-iterations times. Writes only comments to the fork PR.
+If the review gate passes and the PR's own checks pass, stop. If open Copilot findings
+or failing checks remain and the agent is idle, post one @copilot comment asking it to
+fix or explain, reply, resolve, and make CI pass. A new comment is posted only after a
+newer Copilot review round than the last one, and at most --max-iterations times.
+Writes only comments to the fork PR.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ MARKER = "<!-- address-reviews -->"
 NUDGE = ("@copilot Please address every open Copilot code review thread on this PR, and any issue "
          "listed only in the latest Copilot review summary. For each one, either fix the code or "
          "explain why the finding does not apply, reply on the thread with what you did, and "
-         "resolve it. Then push your changes.\n\n" + MARKER)
+         "resolve it. Also fix any failing checks on this PR. Then push your changes.\n\n" + MARKER)
 BUSY = {"queued", "in_progress"}
 
 
@@ -44,15 +45,17 @@ def copilot_rounds(reviews: list[dict]) -> list[dict]:
 
 
 def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
-           nudges: list[dict], busy: bool, since: str | None, limit: int) -> str:
-    """pass, wait, nudge or stop. Pure, so the policy is testable offline."""
-    if final.review_gate(head, reviews, threads, comments, since):
+           nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass") -> str:
+    """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state.
+    Pure, so the policy is testable offline."""
+    if final.review_gate(head, reviews, threads, comments, since) and checks == "pass":
         return "pass"
     rounds = copilot_rounds(reviews)
     if busy or not rounds or rounds[-1].get("commit_id") != head:
         return "wait"
-    if all(final.thread_settled(t) for t in threads) and final.body_clean(rounds[-1].get("body")):
-        return "wait"  # nothing for the agent; a clean review of the full diff is still due
+    if (all(final.thread_settled(t) for t in threads) and final.body_clean(rounds[-1].get("body"))
+            and checks != "fail"):
+        return "wait"  # nothing for the agent; a clean review or CI result is still due
     last = max((n["created_at"] for n in nudges), default="")
     if last and rounds[-1]["submitted_at"] <= last:
         return "wait"  # the agent already has this round's threads
@@ -70,21 +73,19 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int) -> str:
         nudges = [c for c in final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
                   if is_nudge(c)]
         since = final.retarget_time(number)
-        busy = agent_busy(pr["html_url"])
+        checks = final.read_checks(number, head)
         action = decide(head, reviews, final.read_threads(number), comments, nudges,
-                        busy, since, limit)
-        print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]}: {action}", file=sys.stderr)
-        # An idle agent's head is final until the next nudge; fork CI ignores PRs based on staging.
-        if not busy and action != "nudge" and final.dispatch_ci(pr["head"]["ref"], head):
-            print(f"dispatched fork CI on {pr['head']['ref']} for {head[:12]}", file=sys.stderr)
+                        agent_busy(pr["html_url"]), since, limit, checks)
+        print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks}: {action}",
+              file=sys.stderr)
         if action == "pass":
             return "pass"
         if action == "stop":
-            raise ValueError(f"open Copilot threads remain after {limit} requests; a human decides next")
+            raise ValueError(f"open Copilot findings or failing checks remain after {limit} requests; a human decides next")
         if action == "nudge":
             stage.command("gh", "pr", "comment", str(number), "-R", stage.FORK, "--body", NUDGE)
         if time.monotonic() >= deadline:
-            raise ValueError("timed out before the review gate passed; rerun to continue")
+            raise ValueError("timed out before the review and CI gates passed; rerun to continue")
         time.sleep(poll)
 
 

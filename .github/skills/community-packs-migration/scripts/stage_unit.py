@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path, PurePosixPath
 from string import Template
 from urllib.parse import quote
@@ -296,6 +297,7 @@ def stage_in(args: argparse.Namespace, unit: dict, task: str, branch: str, check
         ["git", "push", "origin", f"HEAD:refs/heads/{branch}"],
         ["gh", "agent-task", "create", "-R", FORK, "--base", branch,
          "--custom-agent", "query-contributor", "-F", str(brief_path)],
+        ["gh", "pr", "edit", "<agent PR>", "-R", FORK, "--base", "main"],
     ]
     if not args.dry_run:
         git(checkout, "add", "-A")
@@ -311,9 +313,38 @@ def stage_in(args: argparse.Namespace, unit: dict, task: str, branch: str, check
                 "Do not rerun staging. Create the task manually with gh's own login (no GH_TOKEN): "
                 + shlex.join(actions[1])) from None
         (args.work / "agent-task-receipt.txt").write_text(receipt + "\n", encoding="utf-8")
+        fork_pr = retarget_agent_pr(branch, args.pr_wait_seconds, args.poll_seconds)
     return {"dry_run": args.dry_run, "private_deny_configured": deny_configured,
             "branch": branch, "checkout": str(checkout), "checkout_removed": args.dry_run,
-            "spec": str(args.work / "spec.json"), "planned_actions": actions}
+            "spec": str(args.work / "spec.json"), "planned_actions": actions,
+            "fork_pr": None if args.dry_run else fork_pr}
+
+
+def retarget_agent_pr(branch: str, seconds: int, poll: int) -> str:
+    """Point the agent PR at fork main as soon as it opens, so fork CI (pull_request on main)
+    runs on every agent push and Copilot review sees the whole unit. Returns the PR URL."""
+    manual = shlex.join(["gh", "pr", "edit", "<agent PR>", "-R", FORK, "--base", "main"])
+    deadline = time.monotonic() + seconds
+    try:
+        while True:
+            prs = gh_json("pr", "list", "-R", FORK, "--base", branch, "--state", "open",
+                          "--json", "number,url")
+            if len(prs) > 1:
+                raise ValueError(f"more than one open PR targets {branch}")
+            if prs:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"no agent PR targeting {branch} appeared in time")
+            time.sleep(min(poll, max(0, deadline - time.monotonic())))
+        number = str(prs[0]["number"])
+        command("gh", "pr", "edit", number, "-R", FORK, "--base", "main")
+        if gh_json("pr", "view", number, "-R", FORK, "--json", "baseRefName")["baseRefName"] != "main":
+            raise ValueError(f"retarget of PR {number} to main was not confirmed")
+    except (ValueError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"{branch} was pushed and the agent task was created, but the PR was not retargeted ({exc}). "
+            f"Do not rerun staging. Once the agent PR opens, run: {manual}") from None
+    return prs[0]["url"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -325,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--requirements", type=Path, help="reviewed neutral task text, not raw triage")
     parser.add_argument("--replace", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--pr-wait-seconds", type=int, default=900,
+                        help="how long to wait for the agent PR before retargeting it to main")
+    parser.add_argument("--poll-seconds", type=int, default=15)
     args = parser.parse_args(argv)
     if any("=" not in r or not r.split("=", 1)[0] for r in args.replace):
         parser.error("--replace requires nonempty OLD=NEW")
