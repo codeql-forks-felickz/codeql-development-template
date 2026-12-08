@@ -289,6 +289,8 @@ command, because C# CI takes about 25 minutes and the agent must test locally on
 the whole test directory before every push (brief rule 5).
 Finalization requires the fork PR body to show the local `codeql test run`
 command and result naming the current head SHA (at least its first 7 characters).
+`address_reviews.py` treats missing evidence as unfinished work and nudges the
+agent for it, and retries transient read failures up to 5 polls in a row.
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

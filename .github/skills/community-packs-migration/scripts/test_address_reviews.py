@@ -59,6 +59,14 @@ class Decide(unittest.TestCase):
         self.assertEqual(addr.decide("head", [review(5)], replied, [], [], False, None, 5, "pending"), "wait")
         self.assertEqual(addr.decide("head", [review(5)], replied, [], [], False, None, 5), "pass")
 
+    def test_clean_round_and_ci_without_test_evidence_nudges_instead_of_passing(self):
+        settled = [thread(resolved=True, replied=True)]
+        self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "pass", False),
+                         "nudge")
+        self.assertEqual(addr.decide("head", [review(5)], settled, [], [], False, None, 5, "pending", False),
+                         "wait")
+        self.assertIn("codeql test run", addr.NUDGE)
+
     def test_earlier_manual_copilot_mentions_count_toward_the_cap(self):
         self.assertTrue(addr.is_nudge({"body": "@copilot please address the open threads"}))
         self.assertFalse(addr.is_nudge({"body": "Looks good"}))
@@ -92,6 +100,13 @@ class AgentState(unittest.TestCase):
         with patch.object(stage, "command", side_effect=RuntimeError("gone")):
             self.assertEqual(addr.ci_failure_note(["https://ci/runs/1"]), "")
         self.assertEqual(addr.ci_failure_note([]), "")
+
+    def test_transient_read_failures_retry_then_stop(self):
+        with patch.object(addr.final, "read_pr", side_effect=RuntimeError("gh api failed")) as read, \
+                patch.object(addr.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "gh api failed"):
+                addr.loop(1, "cs-07", 5, 1, 3600, addr.Path("unused"))
+        self.assertEqual(read.call_count, addr.TRANSIENT_LIMIT)
 
     def test_busy_matches_this_pr_only_and_drops_the_inherited_token(self):
         url = pr()["html_url"]

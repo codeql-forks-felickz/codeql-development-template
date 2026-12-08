@@ -26,7 +26,11 @@ MARKER = "<!-- address-reviews -->"
 NUDGE = ("@copilot Please address every open Copilot code review thread on this PR, and any issue "
          "listed only in the latest Copilot review summary. For each one, either fix the code or "
          "explain why the finding does not apply, reply on the thread with what you did, and "
-         "resolve it. Also fix any failing checks on this PR. Then push your changes.\n\n" + MARKER)
+         "resolve it. Also fix any failing checks on this PR. Before pushing, run `codeql test run "
+         "--threads=4` on every test directory of the query and make it pass. Then push, and update "
+         "the PR description with the exact test command, the pushed head commit SHA and the final "
+         "result.\n\n" + MARKER)
+TRANSIENT_LIMIT = 5
 BUSY = {"queued", "in_progress"}
 TEST_ENTRY = re.compile(r'"test":\s*"([^"]+)"')
 FAILED = re.compile(r'"pass":\s*false')
@@ -93,16 +97,18 @@ def copilot_rounds(reviews: list[dict]) -> list[dict]:
 
 
 def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
-           nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass") -> str:
-    """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state.
-    Pure, so the policy is testable offline."""
-    if final.review_gate(head, reviews, threads, comments, since, replied_ok=True) and checks == "pass":
+           nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass",
+           evidence: bool = True) -> str:
+    """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state;
+    evidence is whether the PR body shows local test results for head. Pure, so testable offline."""
+    if (final.review_gate(head, reviews, threads, comments, since, replied_ok=True) and checks == "pass"
+            and evidence):
         return "pass"
     rounds = copilot_rounds(reviews)
     if busy or not rounds or rounds[-1].get("commit_id") != head:
         return "wait"
     if (all(final.thread_ready(t) for t in threads) and final.body_clean(rounds[-1].get("body"))
-            and checks != "fail"):
+            and checks != "fail" and (evidence or checks != "pass")):
         return "wait"  # nothing for the agent; a clean review or CI result is still due
     last = max((n["created_at"] for n in nudges), default="")
     if last and rounds[-1]["submitted_at"] <= last:
@@ -112,22 +118,40 @@ def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[d
 
 def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Path) -> str:
     deadline = time.monotonic() + seconds
+    failures = 0
     while True:
-        pr = final.read_pr(number)
-        final.validate_pr(pr, unit)
-        head = pr["head"]["sha"]
-        reviews = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
-        comments = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
-        nudges = [c for c in final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
-                  if is_nudge(c)]
-        since = final.retarget_time(number)
-        busy = agent_busy(pr["html_url"])
-        # CI is read only for an idle agent, whose head is final; ci_status may close and
-        # reopen the PR once when the head has no pull_request run.
-        checks, urls = ("pending", []) if busy else final.ci_status(number, head, state)
-        action = decide(head, reviews, final.read_threads(number), comments, nudges,
-                        busy, since, limit, checks)
-        print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks}: {action}",
+        try:
+            pr = final.read_pr(number)
+            final.validate_pr(pr, unit)
+            head = pr["head"]["sha"]
+            reviews = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
+            comments = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
+            nudges = [c for c in final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
+                      if is_nudge(c)]
+            since = final.retarget_time(number)
+            busy = agent_busy(pr["html_url"])
+            # CI is read only for an idle agent, whose head is final; ci_status may close and
+            # reopen the PR once when the head has no pull_request run.
+            checks, urls = ("pending", []) if busy else final.ci_status(number, head, state)
+            threads = final.read_threads(number)
+        except RuntimeError as exc:
+            # Reads only: a transient gh or network failure retries; repeated failures stop.
+            failures += 1
+            if failures >= TRANSIENT_LIMIT:
+                raise
+            print(f"{time.strftime('%H:%M:%S')} read failed ({exc}); retry {failures}/{TRANSIENT_LIMIT}",
+                  file=sys.stderr)
+            time.sleep(poll)
+            continue
+        failures = 0
+        try:
+            final.require_test_evidence(pr.get("body"), head)
+            evidence = True
+        except ValueError:
+            evidence = False
+        action = decide(head, reviews, threads, comments, nudges, busy, since, limit, checks, evidence)
+        print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks} "
+              f"evidence {evidence}: {action}",
               file=sys.stderr)
         if action == "pass":
             # Replied threads are resolved only now: clean round on head and CI passed.
