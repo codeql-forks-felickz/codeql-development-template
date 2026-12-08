@@ -27,10 +27,16 @@ NUDGE = ("@copilot Please address every open Copilot code review thread on this 
          "listed only in the latest Copilot review summary. For each one, either fix the code or "
          "explain why the finding does not apply, reply on the thread with what you did, and "
          "resolve it. Also fix any failing checks on this PR. Before pushing, run `codeql test run "
-         "--threads=4` on every test directory of the query and make it pass. Then push, and update "
-         "the PR description with the exact test command, the pushed head commit SHA and the final "
+         "--threads=4` on every test directory of the query and make it pass. Commit and push each "
+         "fix as soon as its tests pass; the session has a time limit and unpushed work is lost. "
+         "After the final push, update the PR description (or, if you cannot, post a PR comment) "
+         "with the exact test command, the pushed head commit SHA and the final "
          "result.\n\n" + MARKER)
 TRANSIENT_LIMIT = 5
+ENDED_UNFINISHED = {"failed", "cancelled", "canceled", "timed_out"}
+RETRY_NOTE = ("\n\nYour previous session ended (for example at the time limit) before pushing. "
+              "Work in small steps: commit and push each fix as soon as its tests pass, and "
+              "post the test command, pushed head SHA and result as a PR comment.")
 BUSY = {"queued", "in_progress"}
 TEST_ENTRY = re.compile(r'"test":\s*"([^"]+)"')
 FAILED = re.compile(r'"pass":\s*false')
@@ -84,11 +90,25 @@ def is_nudge(comment: dict) -> bool:
     return MARKER in body or body.casefold().startswith("@copilot")
 
 
-def agent_busy(url: str) -> bool:
-    """gh agent-task needs gh's own login, so the inherited token is dropped."""
+def agent_tasks(url: str) -> list[dict]:
+    """This PR's agent tasks. gh agent-task needs gh's own login, so the inherited token is dropped."""
     tasks = json.loads(stage.command("gh", "agent-task", "list", "-L", "100", "--json",
-                                     "pullRequestUrl,state", env=stage.oauth_env()))
-    return any(t.get("pullRequestUrl") == url and t.get("state") in BUSY for t in tasks)
+                                     "pullRequestUrl,state,createdAt", env=stage.oauth_env()))
+    return [t for t in tasks if t.get("pullRequestUrl") == url]
+
+
+def agent_busy(url: str) -> bool:
+    return any(t.get("state") in BUSY for t in agent_tasks(url))
+
+
+def failed_after(tasks: list[dict], nudges: list[dict]) -> bool:
+    """The newest task, started after the last nudge, ended without finishing (for example the
+    59 minute timeout), so the last request was never delivered as a push."""
+    if not tasks or not nudges:
+        return False
+    latest = max(tasks, key=lambda t: t.get("createdAt") or "")
+    last = max(n["created_at"] for n in nudges)
+    return latest.get("state") in ENDED_UNFINISHED and (latest.get("createdAt") or "") >= last
 
 
 def copilot_rounds(reviews: list[dict]) -> list[dict]:
@@ -98,9 +118,10 @@ def copilot_rounds(reviews: list[dict]) -> list[dict]:
 
 def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
            nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass",
-           evidence: bool = True) -> str:
+           evidence: bool = True, retry: bool = False) -> str:
     """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state;
-    evidence is whether the PR body shows local test results for head. Pure, so testable offline."""
+    evidence is whether local test results for head were reported; retry is whether the task
+    for the last nudge ended unfinished. Pure, so testable offline."""
     if (final.review_gate(head, reviews, threads, comments, since, replied_ok=True) and checks == "pass"
             and evidence):
         return "pass"
@@ -111,7 +132,7 @@ def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[d
             and checks != "fail" and (evidence or checks != "pass")):
         return "wait"  # nothing for the agent; a clean review or CI result is still due
     last = max((n["created_at"] for n in nudges), default="")
-    if last and rounds[-1]["submitted_at"] <= last:
+    if last and rounds[-1]["submitted_at"] <= last and not retry:
         return "wait"  # the agent already has this round's threads
     return "stop" if len(nudges) >= limit else "nudge"
 
@@ -126,10 +147,12 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
             head = pr["head"]["sha"]
             reviews = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
             comments = final.api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
-            nudges = [c for c in final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
-                      if is_nudge(c)]
+            issue_comments = final.api_pages(f"repos/{stage.FORK}/issues/{number}/comments")
+            nudges = [c for c in issue_comments if is_nudge(c)]
             since = final.retarget_time(number)
-            busy = agent_busy(pr["html_url"])
+            tasks = agent_tasks(pr["html_url"])
+            busy = any(t.get("state") in BUSY for t in tasks)
+            retry = failed_after(tasks, nudges)
             # CI is read only for an idle agent, whose head is final; ci_status may close and
             # reopen the PR once when the head has no pull_request run.
             checks, urls = ("pending", []) if busy else final.ci_status(number, head, state)
@@ -145,13 +168,13 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
             continue
         failures = 0
         try:
-            final.require_test_evidence(pr.get("body"), head)
+            final.require_test_evidence(pr.get("body"), head, issue_comments)
             evidence = True
         except ValueError:
             evidence = False
-        action = decide(head, reviews, threads, comments, nudges, busy, since, limit, checks, evidence)
+        action = decide(head, reviews, threads, comments, nudges, busy, since, limit, checks, evidence, retry)
         print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks} "
-              f"evidence {evidence}: {action}",
+              f"evidence {evidence} retry {retry}: {action}",
               file=sys.stderr)
         if action == "pass":
             # Replied threads are resolved only now: clean round on head and CI passed.
@@ -163,6 +186,7 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
             raise ValueError(f"open Copilot findings or failing checks remain after {limit} requests; a human decides next")
         if action == "nudge":
             note = ci_failure_note(urls) if checks == "fail" else ""
+            note += RETRY_NOTE if retry else ""
             body = NUDGE.replace("\n\n" + MARKER, note + "\n\n" + MARKER)
             stage.command("gh", "pr", "comment", str(number), "-R", stage.FORK, "--body", body)
         elif checks == "approve":

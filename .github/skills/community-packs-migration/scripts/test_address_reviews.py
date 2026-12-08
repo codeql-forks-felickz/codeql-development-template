@@ -67,6 +67,16 @@ class Decide(unittest.TestCase):
                          "wait")
         self.assertIn("codeql test run", addr.NUDGE)
 
+    def test_failed_task_after_the_last_nudge_retries_without_a_new_round(self):
+        rounds = [review(1, body=FINDINGS)]
+        self.assertEqual(addr.decide("head", rounds, [thread()], [], [nudge(2)], False, None, 5,
+                                     retry=True), "nudge")
+        failed = [{"state": "failed", "createdAt": "2026-12-07T12:03:00Z"}]
+        self.assertTrue(addr.failed_after(failed, [nudge(2)]))
+        self.assertFalse(addr.failed_after(failed, [nudge(2), nudge(4)]))
+        self.assertFalse(addr.failed_after([{"state": "completed", "createdAt": "2026-12-07T12:03:00Z"}],
+                                           [nudge(2)]))
+
     def test_earlier_manual_copilot_mentions_count_toward_the_cap(self):
         self.assertTrue(addr.is_nudge({"body": "@copilot please address the open threads"}))
         self.assertFalse(addr.is_nudge({"body": "Looks good"}))

@@ -231,6 +231,13 @@ class Publishing(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "codeql test run"):
                 final.require_test_evidence(body, head)
 
+    def test_agent_comment_counts_as_test_evidence_but_other_authors_do_not(self):
+        head = "0c84280a1b2c3d4e5f60718293a4b5c6d7e8f901"
+        text = "`codeql test run --threads=4 csharp/test/x` at 0c84280a: PASS"
+        final.require_test_evidence("placeholder", head, [{"user": {"login": "Copilot"}, "body": text}])
+        with self.assertRaisesRegex(ValueError, "codeql test run"):
+            final.require_test_evidence("placeholder", head, [{"user": {"login": "someone"}, "body": text}])
+
     def test_template_structure_is_required_in_order(self):
         template = "## Summary\n<!-- keep -->\n## Tests\n- [ ] Validated\n"
         with patch.object(stage, "git", side_effect=[".github/pull_request_template.md", template]):

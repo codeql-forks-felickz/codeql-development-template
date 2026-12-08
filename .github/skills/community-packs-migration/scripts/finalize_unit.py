@@ -340,12 +340,18 @@ def ci_gate(number: int, sha: str, seconds: int, poll: int, state: Path) -> str:
                              "before the timeout; rerun to keep waiting")
         time.sleep(min(poll, max(0, deadline - time.monotonic())))
 
-def require_test_evidence(body: str | None, head: str) -> None:
-    """The agent must paste its local `codeql test run` command and result for the pushed head."""
-    body = body or ""
-    if "codeql test run" not in body or not re.search(rf"\b{re.escape(head[:7])}[0-9a-f]*\b", body):
-        raise ValueError(f"fork PR body must show the local 'codeql test run' command and result for head "
-                         f"{head[:12]}; ask the agent to run the tests and update the description")
+AGENT_LOGINS = {"copilot", "copilot-swe-agent", "copilot-swe-agent[bot]"}
+
+
+def require_test_evidence(body: str | None, head: str, comments: list[dict] = ()) -> None:
+    """The agent must report its local `codeql test run` command and result for the pushed head,
+    in the PR body or in one of its own PR comments (the cloud agent often cannot edit the body)."""
+    sha = re.compile(rf"\b{re.escape(head[:7])}[0-9a-f]*\b")
+    texts = [body or ""] + [c.get("body") or "" for c in comments
+                            if ((c.get("user") or {}).get("login") or "").casefold() in AGENT_LOGINS]
+    if not any("codeql test run" in text and sha.search(text) for text in texts):
+        raise ValueError(f"fork PR body or an agent comment must show the local 'codeql test run' command "
+                         f"and result for head {head[:12]}; ask the agent to run the tests and report them")
 
 
 def require_clean(repo: Path) -> None:
@@ -413,7 +419,10 @@ def finalize(args: argparse.Namespace) -> dict:
             args.ccp, "ls-tree", "-r", "--name-only", head).splitlines()):
         raise ValueError("agent left unintegrated alternative inputs")
     stage.scan_tree(args.ccp, base)
-    require_test_evidence(pr.get("body"), head)
+    try:
+        require_test_evidence(pr.get("body"), head)
+    except ValueError:
+        require_test_evidence(pr.get("body"), head, api_pages(f"repos/{stage.FORK}/issues/{args.pr}/comments"))
     stage.deny_text(pr["title"] + "\n" + (pr.get("body") or ""))
     stage.deny_text(stage.git(args.ccp, "log", "--format=%B", f"{base}..{head}"))
     checks = cpm.run_checks(spec, args.ccp, args.codeql, cpm.COMMON_DENY + cpm.extra_deny_names(),

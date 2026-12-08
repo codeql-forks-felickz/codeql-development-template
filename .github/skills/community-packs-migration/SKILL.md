@@ -287,10 +287,16 @@ approval is still needed. When CI fails, the nudge lists the failing `.expected`
 files parsed from the run log and the local `codeql test run --threads=4 <dirs>`
 command, because C# CI takes about 25 minutes and the agent must test locally on
 the whole test directory before every push (brief rule 5).
-Finalization requires the fork PR body to show the local `codeql test run`
-command and result naming the current head SHA (at least its first 7 characters).
-`address_reviews.py` treats missing evidence as unfinished work and nudges the
-agent for it, and retries transient read failures up to 5 polls in a row.
+Finalization requires the fork PR body, or a PR comment by the Copilot agent, to
+show the local `codeql test run` command and result naming the current head SHA
+(at least its first 7 characters). Cloud agents often report in comments because
+they cannot edit the description. `address_reviews.py` treats missing evidence
+as unfinished work and nudges the agent for it, and retries transient read
+failures up to 5 polls in a row. When the agent task started after the last
+nudge ends unfinished (state `failed` or `cancelled`, for example at the
+59-minute limit, which drops uncommitted work), the loop nudges again without
+waiting for a new review round and asks the agent to push each fix as soon as
+its tests pass.
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

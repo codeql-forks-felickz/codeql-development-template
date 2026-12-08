@@ -39,8 +39,11 @@ leave duplicate query ids, obsolete help or tests, or temporary reference files.
    `codeql test run --threads=4` on the whole test directory of the unit's query,
    plus every test directory whose query imports a library you changed. Never
    push with failing local tests. Paste the exact command, the pushed head commit
-   SHA and the final pass/fail summary in the PR description, and update it on
-   each push. CI takes about 25 minutes, so it is a final check, not the test loop.
+   SHA and the final pass/fail summary in the PR description (or, if you cannot
+   edit it, in a PR comment), and update it on each push. CI takes about 25
+   minutes, so it is a final check, not the test loop. The session ends after
+   about 59 minutes and unpushed work is lost: commit and push each fix as soon
+   as its tests pass instead of batching everything into one final push.
 6. Make sure the query is selected by the suite for its group and its pack is
    named in the published configs. Do not add a config reference to an
    unpublished pack or suite. Report a blocker rather than guessing.
