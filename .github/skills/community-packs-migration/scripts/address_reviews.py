@@ -118,17 +118,18 @@ def copilot_rounds(reviews: list[dict]) -> list[dict]:
 
 def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
            nudges: list[dict], busy: bool, since: str | None, limit: int, checks: str = "pass",
-           evidence: bool = True, retry: bool = False) -> str:
+           evidence: bool = True, retry: bool = False, waive_clean: bool = False) -> str:
     """pass, wait, nudge or stop. checks is the PR head's pass, pending or fail state;
     evidence is whether local test results for head were reported; retry is whether the task
     for the last nudge ended unfinished. Pure, so testable offline."""
-    if (final.review_gate(head, reviews, threads, comments, since, replied_ok=True) and checks == "pass"
+    if (final.review_gate(head, reviews, threads, comments, since, replied_ok=True, waive_clean=waive_clean)
+            and checks == "pass"
             and evidence):
         return "pass"
     rounds = copilot_rounds(reviews)
     if busy or not rounds or rounds[-1].get("commit_id") != head:
         return "wait"
-    if (all(final.thread_ready(t) for t in threads) and final.body_clean(rounds[-1].get("body"))
+    if (all(final.thread_ready(t) for t in threads) and (waive_clean or final.body_clean(rounds[-1].get("body")))
             and checks != "fail" and (evidence or checks != "pass")):
         return "wait"  # nothing for the agent; a clean review or CI result is still due
     last = max((n["created_at"] for n in nudges), default="")
@@ -137,7 +138,9 @@ def decide(head: str, reviews: list[dict], threads: list[dict], comments: list[d
     return "stop" if len(nudges) >= limit else "nudge"
 
 
-def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Path) -> str:
+def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Path,
+         waive: str | None = None) -> str:
+    waived = final.record_waiver(state, number, waive)
     deadline = time.monotonic() + seconds
     failures = 0
     while True:
@@ -172,14 +175,14 @@ def loop(number: int, unit: str, limit: int, poll: int, seconds: int, state: Pat
             evidence = True
         except ValueError:
             evidence = False
-        action = decide(head, reviews, threads, comments, nudges, busy, since, limit, checks, evidence, retry)
+        action = decide(head, reviews, threads, comments, nudges, busy, since, limit, checks, evidence, retry, waived)
         print(f"{time.strftime('%H:%M:%S')} {pr['html_url']} head {head[:12]} checks {checks} "
               f"evidence {evidence} retry {retry}: {action}",
               file=sys.stderr)
         if action == "pass":
             # Replied threads are resolved only now: clean round on head and CI passed.
             final.resolve_replied(number)
-            if final.read_pr(number)["head"]["sha"] != head or not final.read_reviews(number, head, since):
+            if final.read_pr(number)["head"]["sha"] != head or not final.read_reviews(number, head, since, waive_clean=waived):
                 raise ValueError("review gate changed while resolving replied threads; rerun")
             return "pass"
         if action == "stop":
@@ -206,12 +209,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=int, default=4 * 3600)
     parser.add_argument("--state-dir", type=Path, default=Path(tempfile.gettempdir()) / "ccp-review-state",
                         help="records the one close and reopen per head that starts CI")
+    parser.add_argument("--waive-clean-review", metavar="REASON",
+                        help="recorded human override, as in finalize_unit.py")
     args = parser.parse_args(argv)
     if args.max_iterations < 1 or args.poll_seconds < 1:
         parser.error("--max-iterations and --poll-seconds must be positive")
     try:
         print(loop(args.pr, args.unit, args.max_iterations, args.poll_seconds, args.timeout_seconds,
-                   args.state_dir))
+                   args.state_dir, args.waive_clean_review))
     except (ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

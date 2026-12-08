@@ -95,6 +95,20 @@ class ReviewGate(unittest.TestCase):
         self.assertFalse(final.review_gate("head", [review(5)], [], [], since))
         self.assertTrue(final.review_gate("head", [review(4), review(6)], [], [], since))
 
+    def test_waiver_accepts_findings_on_head_but_not_unreplied_threads_or_stale_rounds(self):
+        findings = [{"pull_request_review_id": 1, "user": {"login": BOT}}]
+        noisy = [review(1, body="Changes recommended")]
+        open_thread = {"isResolved": False, "comments": {"nodes": [{"author": {"login": BOT}}],
+                                                         "pageInfo": {"hasNextPage": False}}}
+        self.assertTrue(final.review_gate("head", noisy, [], findings, waive_clean=True))
+        self.assertFalse(final.review_gate("head", noisy, [open_thread], findings, waive_clean=True))
+        self.assertFalse(final.review_gate("new", noisy, [], findings, waive_clean=True))
+        self.assertFalse(final.review_gate("head", noisy, [], findings, "2026-12-07T13:00:00Z", waive_clean=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(final.record_waiver(Path(tmp), 15, None))
+            self.assertTrue(final.record_waiver(Path(tmp), 15, "heuristic scope, user override"))
+            self.assertIn("heuristic scope", (Path(tmp) / "15.waive-clean-review").read_text(encoding="utf-8"))
+
     def test_current_summary_format_needs_approval_and_no_missed_or_deferred_issues(self):
         changed = ("<details>\n<summary><strong>What changed in this PR</strong></summary>\n\n"
                    "Adds a check that defers to a human review helper.\n</details>\n")

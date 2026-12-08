@@ -77,6 +77,15 @@ class Decide(unittest.TestCase):
         self.assertFalse(addr.failed_after([{"state": "completed", "createdAt": "2026-12-07T12:03:00Z"}],
                                            [nudge(2)]))
 
+    def test_waived_clean_round_passes_only_when_every_thread_is_replied(self):
+        rounds = [review(5, body=FINDINGS)]
+        self.assertEqual(addr.decide("head", rounds, [thread(replied=True)], [], [], False, None, 5,
+                                     waive_clean=True), "pass")
+        self.assertEqual(addr.decide("head", rounds, [thread()], [], [], False, None, 5,
+                                     waive_clean=True), "nudge")
+        self.assertEqual(addr.decide("head", rounds, [thread(replied=True)], [], [], False, None, 5,
+                                     "fail", waive_clean=True), "nudge")
+
     def test_earlier_manual_copilot_mentions_count_toward_the_cap(self):
         self.assertTrue(addr.is_nudge({"body": "@copilot please address the open threads"}))
         self.assertFalse(addr.is_nudge({"body": "Looks good"}))

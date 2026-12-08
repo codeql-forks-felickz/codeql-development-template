@@ -297,6 +297,14 @@ nudge ends unfinished (state `failed` or `cancelled`, for example at the
 59-minute limit, which drops uncommitted work), the loop nudges again without
 waiting for a new review round and asks the agent to push each fix as soon as
 its tests pass.
+A human may waive the clean-round rule for one unit with
+`--waive-clean-review "<reason>"` (on both `address_reviews.py` and
+`finalize_unit.py`), for example when a broad heuristic query keeps drawing new
+speculative edge cases. The waiver is written to the state directory, logged,
+and reported in the finalize result. It only accepts a Copilot round on head
+(after the retarget) that is not clean; every Copilot thread must still have a
+reply ("won't fix, heuristic scope: <reason>" for declined findings) and be
+resolved, and the CI, test-evidence and local gates still apply.
 Local gates scan both sides of the full diff, the fork PR title and body, and
 commit messages without exposing denied terms. They run format, strict compile,
 tests, suites and config checks with the user CodeQL config hidden and

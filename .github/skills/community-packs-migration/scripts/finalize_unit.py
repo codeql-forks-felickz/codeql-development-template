@@ -92,9 +92,11 @@ def body_clean(body: str | None) -> bool:
 
 
 def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: list[dict],
-                since: str | None = None, replied_ok: bool = False) -> bool:
+                since: str | None = None, replied_ok: bool = False, waive_clean: bool = False) -> bool:
     """One clean Copilot round on head; with since, the round must postdate the retarget to main.
-    With replied_ok, replied but unresolved threads count, so the harness may resolve them."""
+    With replied_ok, replied but unresolved threads count, so the harness may resolve them.
+    waive_clean is a recorded human override: the round on head need not be clean, but every
+    Copilot thread must still be replied to (and resolved before publishing)."""
     if not all((thread_ready if replied_ok else thread_settled)(t) for t in threads):
         return False
     rounds = sorted(
@@ -102,12 +104,29 @@ def review_gate(head: str, reviews: list[dict], threads: list[dict], comments: l
          and r.get("state") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
          and r.get("submitted_at")],
         key=lambda r: (r.get("submitted_at") or "", r["id"]))
-    if not rounds or rounds[-1].get("commit_id") != head or not body_clean(rounds[-1].get("body")):
+    if not rounds or rounds[-1].get("commit_id") != head:
         return False
     # Retargeting changes the reviewed diff without changing head; older rounds saw a smaller diff.
     if since and rounds[-1]["submitted_at"] <= since:
         return False
+    if waive_clean:
+        return True
+    if not body_clean(rounds[-1].get("body")):
+        return False
     return not any(c.get("pull_request_review_id") == rounds[-1]["id"] for c in comments)
+
+
+def record_waiver(state: Path, number: int, reason: str | None) -> bool:
+    """Write the human override to the local state directory and log it; returns whether waived."""
+    if not reason:
+        return False
+    if not reason.strip():
+        raise ValueError("--waive-clean-review needs a reason")
+    state.mkdir(parents=True, exist_ok=True)
+    (state / f"{number}.waive-clean-review").write_text(
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S')} clean Copilot round waived: {reason.strip()}\n", encoding="utf-8")
+    print(f"WAIVER: clean Copilot round waived for PR {number}: {reason.strip()}", file=sys.stderr)
+    return True
 
 
 def retarget_time(number: int) -> str | None:
@@ -144,10 +163,11 @@ def read_threads(number: int) -> list[dict]:
         cursor = connection["pageInfo"]["endCursor"]
 
 
-def read_reviews(number: int, head: str, since: str | None = None, replied_ok: bool = False) -> bool:
+def read_reviews(number: int, head: str, since: str | None = None, replied_ok: bool = False,
+                 waive_clean: bool = False) -> bool:
     reviews = api_pages(f"repos/{stage.FORK}/pulls/{number}/reviews")
     comments = api_pages(f"repos/{stage.FORK}/pulls/{number}/comments")
-    return review_gate(head, reviews, read_threads(number), comments, since, replied_ok)
+    return review_gate(head, reviews, read_threads(number), comments, since, replied_ok, waive_clean)
 
 
 RESOLVE = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
@@ -206,7 +226,7 @@ def request_review_once(number: int, head: str, state: Path) -> bool:
 
 
 def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path,
-                 since: str | None = None) -> dict:
+                 since: str | None = None, waive_clean: bool = False) -> dict:
     deadline = time.monotonic() + seconds
     requested = False
     while True:
@@ -214,7 +234,7 @@ def wait_reviews(number: int, unit: str, seconds: int, poll: int, state: Path,
         validate_pr(pr, unit)
         if pr["base"]["ref"] != "main":
             raise ValueError("fork PR base changed during review")
-        if read_reviews(number, pr["head"]["sha"], since, replied_ok=True):
+        if read_reviews(number, pr["head"]["sha"], since, replied_ok=True, waive_clean=waive_clean):
             latest = read_pr(number)
             if latest["head"]["sha"] == pr["head"]["sha"]:
                 return latest
@@ -402,11 +422,12 @@ def finalize(args: argparse.Namespace) -> dict:
         raise ValueError("--review-state must be outside the checkout")
     pr = require_main(args.pr, args.unit, args.delete_staging)
     since = retarget_time(args.pr)
-    pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since)
+    waived = record_waiver(state, args.pr, getattr(args, "waive_clean_review", None))
+    pr = wait_reviews(args.pr, args.unit, args.wait_seconds, args.poll_seconds, state, since, waived)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     ci = ci_gate(args.pr, head, args.ci_seconds, args.poll_seconds, state)
     resolved = resolve_replied(args.pr)
-    if read_pr(args.pr)["head"]["sha"] != head or not read_reviews(args.pr, head, since):
+    if read_pr(args.pr)["head"]["sha"] != head or not read_reviews(args.pr, head, since, waive_clean=waived):
         raise ValueError("review gate changed while resolving replied threads; rerun finalization")
     stage.git(args.ccp, "fetch", "origin", "main", f"refs/pull/{args.pr}/head")
     stage.git(args.ccp, "fetch", f"https://github.com/{stage.UPSTREAM}.git", "main")
@@ -439,6 +460,7 @@ def finalize(args: argparse.Namespace) -> dict:
     current = ensure_snapshot(args.pr, head, base)
     stage.deny_text(current["title"] + "\n" + (current.get("body") or ""))
     result = {"fork_pr": pr["html_url"], "head": head, "fork_ci": ci, "resolved_threads": resolved,
+              "clean_review_waived": getattr(args, "waive_clean_review", None),
               "local_gates": "passed",
               "measure": "passed" if args.measure_db else "not requested", "upstream_pr": None}
     if not args.confirm_upstream:
@@ -495,6 +517,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--measure-db", type=Path)
     parser.add_argument("--measure-out", type=Path)
     parser.add_argument("--confirm-upstream", action="store_true", help="explicit human approval to publish upstream")
+    parser.add_argument("--waive-clean-review", metavar="REASON",
+                        help="recorded human override: accept a non-clean Copilot round on head; every "
+                             "thread must still be replied to and resolved, and CI and evidence still apply")
     parser.add_argument("--title")
     parser.add_argument("--upstream-body", type=Path, help="reviewed text preserving the upstream PR template")
     parser.add_argument("--output-body", type=Path, default=Path("upstream-body.final.md"))
